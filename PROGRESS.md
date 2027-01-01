@@ -6,7 +6,11 @@ Read this first in a new session, then `docs/PLAN.md` for the design.
 
 - Current milestone: 1, core server.
 - Done: toolchain, project scaffold, survey of existing projects, plan, TCP echo server.
-- Next: list the Milestone 1 commands, then the RESP2 parser with limits and a fuzz test.
+- Commands for Milestone 1 are listed in `docs/M1-COMMANDS.md`.
+- In progress, in parallel: RESP2 parser on branch `resp`, key store on branch `store`. Each has a
+  git worktree in the session's scratch folder. If that folder is gone, run `git worktree prune`
+  and continue from the branch. Review, then merge both into `main`.
+- Next: the command layer, which needs per-connection state in `bledis.net.Handler`.
 - Known gap: the event loop does not cap a client's input buffer. The protocol layer must do it.
 
 ## Setup on this machine
