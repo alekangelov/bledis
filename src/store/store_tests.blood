@@ -84,8 +84,8 @@ test "a deadline in the past" {
     assert !s.contains(b"k", 100)
     assert s.len() == 1
     assert s.next_deadline() == .Some(-5)
-    let gone: Vec<Vec<u8>> = []
-    assert s.expire_due(100, 10) { k => gone.push(k.to_vec()) } == 1
+    assert s.expire_due(100, 10) == 1
+    let gone = s.take_expired()
     assert gone[0] == std.bytes.of_str("k")
     assert s.len() == 0
     assert s.next_deadline() == .None
@@ -98,11 +98,10 @@ test "deadlines at the limits of i64" {
     assert s.contains(b"never", std.i64.MAX - 1)
     assert !s.contains(b"never", std.i64.MAX)
     assert !s.contains(b"always", std.i64.MIN)
-    let n: u64 = 0
-    assert s.expire_due(0, 10) { _k => n += 1 } == 1
-    assert n == 1
+    assert s.expire_due(0, 10) == 1
+    assert s.take_expired().len() == 1
     assert s.next_deadline() == .Some(std.i64.MAX)
-    assert s.expire_due(std.i64.MAX, std.u64.MAX) { _k => n += 1 } == 1
+    assert s.expire_due(std.i64.MAX, std.u64.MAX) == 1
     assert s.len() == 0
 }
 
@@ -115,18 +114,22 @@ test "expire_due honours its budget and survives stale items" {
         }
     }
     assert s.heap.len() <= 264
-    let n: u64 = 0
-    assert s.expire_due(2000, 0) { _k => n += 1 } == 0
-    assert s.expire_due(2000, 7) { _k => n += 1 } <= 7
+    assert s.expire_due(2000, 0) == 0
+    let first = s.expire_due(2000, 7)
+    assert first <= 7
+    let n: u64 = first
     loop (calls: u64 = 0) {
         assert calls < 1000
-        let got = s.expire_due(2000, 7) { _k => n += 1 }
+        let got = s.expire_due(2000, 7)
+        n += got
         if got == 0 && s.len() == 0 {
             break
         }
         continue(calls + 1)
     }
     assert n == 100
+    assert s.take_expired().len() == 100
+    assert s.expired_total() == 100
     assert s.heap.len() <= 64
 }
 
@@ -220,7 +223,7 @@ test "reading and changing a large value does not copy it" {
     assert s.used_bytes() == s.recount_bytes()
 }
 
-test "for_each visits every live key once, in bucket order" {
+test "for_each visits every live key once, in hash order" {
     let s = Store.new(Options { seed: [1; 16], split_at: 8 })
     for i in 0..500 {
         let k = scan_key("k", i)
@@ -231,10 +234,35 @@ test "for_each visits every live key once, in bucket order" {
     let last: u64 = 0
     s.for_each(10) { k, _v, _t =>
         assert seen.insert(k.to_vec())
-        // The top bits that name a bucket at the shallowest depth never go backwards.
-        let position = s.sip.hash13(k) >> 58
+        let position = s.sip.hash13(k)
         assert position >= last
         last = position
     }
     assert seen.len() == 400
+}
+
+test "every way of deleting an expired key reports it once" {
+    let s = plain_store()
+    for name in ["found", "target", "source", "due", "random"] {
+        let k = std.bytes.of_str(name)
+        let _ = s.set(k.view_of(), .Int(1), .At(10), 0)
+    }
+    let _ = s.set(b"live", .Int(1), .Keep, 0)
+    assert !s.remove(b"found", 10)
+    assert !s.remove(b"found", 10)
+    assert s.rename(b"live", b"target", 10)
+    assert !s.rename(b"source", b"live", 10)
+    let first = s.take_expired()
+    assert first.len() == 3
+    assert first[0] == std.bytes.of_str("found")
+    assert first[1] == std.bytes.of_str("target")
+    assert first[2] == std.bytes.of_str("source")
+    assert s.take_expired().len() == 0
+    for _i in 0..50 {
+        assert s.random_key(10) == .Some(std.bytes.of_str("target"))
+    }
+    let _ = s.expire_due(10, 10)
+    assert s.take_expired().len() == 2
+    assert s.expired_total() == 5
+    assert s.len() == 1
 }
