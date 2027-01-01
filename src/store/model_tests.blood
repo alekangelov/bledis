@@ -1,0 +1,430 @@
+/// Long random operation sequences checked against a plain `Map`.
+namespace bledis.store
+
+struct Ref {
+    data: Vec<u8>,
+    deadline: Option<i64>,
+    accessed: u64,
+}
+
+@derive(Copy)
+struct Rng { state: u64 }
+
+@overflow(wrap)
+fn Rng.next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9e37_79b9_7f4a_7c15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+fn test_options(mask: u64) -> Options {
+    Options { seed: [7; 16], split_at: 8, hash_mask: mask }
+}
+
+/// Key `i` of the pool: short, long and empty keys.
+fn pool_key(i: u64) -> Vec<u8> {
+    if i == 0 {
+        return []
+    }
+    let s: str = if i % 13 == 0 { "a-much-longer-key-to-leave-the-short-path-$i" } else { "k$i" }
+    std.bytes.of_str(s)
+}
+
+fn random_bytes(mut r: Rng) -> Vec<u8> {
+    let s: str = match r.below(6) {
+        0 => "",
+        1 => "007",
+        2 => "-0",
+        3 => "${r.below(100000)}",
+        4 => "-${r.below(100000) + 1}",
+        _ => "value-${r.next()}",
+    }
+    std.bytes.of_str(s)
+}
+
+fn value_bytes(v: Value) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    v.write_to(mut out)
+    out.view_of().to_vec()
+}
+
+fn is_due(r: Ref, now: i64) -> bool {
+    if r.deadline is .Some(at) { now >= at } else { false }
+}
+
+/// The reference's view of a key, `.None` once expired.
+fn live(m: Map<Vec<u8>, Ref>, k: Vec<u8>, now: i64) -> bool {
+    if m.get_view(k) is .Some(r) { !is_due(r, now) } else { false }
+}
+
+/// What the reference does when an operation that changes the store looks a key up.
+fn purge(mut m: Map<Vec<u8>, Ref>, k: Vec<u8>, now: i64) {
+    let stored = m.contains(k)
+    if stored && !live(m, k, now) {
+        let _ = m.remove(k)
+    }
+}
+
+fn copy_ref(r: Ref) -> Ref {
+    Ref { data: r.data.clone(), deadline: r.deadline, accessed: r.accessed }
+}
+
+/// Directory, segments, depth counts and totals agree with each other.
+fn check_structure(s: Store) {
+    let t = s.table
+    assert t.dir.len() == 1 << t.bits
+    let entries: u64 = 0
+    let expiring: u64 = 0
+    let payload: u64 = 0
+    let slots: u64 = 0
+    let seg: u64 = 0
+    for g in t.segs {
+        assert g.depth <= t.bits
+        assert t.at_depth[g.depth] > 0
+        let spread = t.bits - g.depth
+        for i in 0..(1 << spread) {
+            assert t.dir[(g.prefix << spread) + i].to_u64() == seg
+        }
+        slots += 1 << spread
+        let count: u64 = 0
+        let bucket: u64 = 0
+        for b in g.buckets {
+            for e in b {
+                assert t.segment_of(e.hash) == seg
+                assert bucket_of(e.hash, g.depth) == bucket
+                assert e.hash == s.sip.hash13(e.key.view_of()) & s.hash_mask
+                count += 1
+                payload += e.key.len() + e.value.heap_len()
+                if e.expires {
+                    expiring += 1
+                }
+            }
+            bucket += 1
+        }
+        assert count == g.count
+        entries += count
+        seg += 1
+    }
+    assert slots == t.dir.len()
+    assert entries == t.len
+    assert expiring == s.expiring
+    assert payload == s.payload
+    assert s.heap.len() >= expiring
+    assert s.heap.len() <= expiring * 2 + 64
+}
+
+fn check_totals(s: Store, m: Map<Vec<u8>, Ref>) {
+    assert s.len() == m.len()
+    let expiring: u64 = 0
+    let payload: u64 = 0
+    let keys = m.keys_view()
+    for k in keys {
+        if m.get_view(k) is .Some(r) {
+            if r.deadline.is_some() {
+                expiring += 1
+            }
+            let heap: u64 = if parse_canonical(r.data.view_of()).is_some() && s.is_int(k) {
+                0
+            } else {
+                r.data.len()
+            }
+            payload += k.len() + heap
+        }
+    }
+    assert s.expiring_len() == expiring
+    assert s.payload == payload
+    assert s.used_bytes() == s.recount_bytes()
+}
+
+/// The same figure as `used_bytes`, counted from scratch.
+fn Store.recount_bytes(s: Store) -> u64 {
+    let total: u64 = s.table.segs.len() * SEGMENT_BYTES + s.table.dir.len() * 4
+        + s.heap.len() * HEAP_ITEM_BYTES
+    for g in s.table.segs {
+        for b in g.buckets {
+            for e in b {
+                total += std.mem.size_of<Entry>() + e.key.len() + e.value.heap_len()
+            }
+        }
+    }
+    total
+}
+
+/// Whether the stored value is held as a number, expired or not.
+fn Store.is_int(s: Store, k: Vec<u8>) -> bool {
+    if s.get(k.view_of(), std.i64.MIN) is .Some(v) { v is .Int(_) } else { false }
+}
+
+fn check_key(s: Store, m: Map<Vec<u8>, Ref>, k: Vec<u8>, now: i64) {
+    let there = live(m, k, now)
+    assert s.contains(k.view_of(), now) == there
+    assert s.get(k.view_of(), now).is_some() == there
+    if !there {
+        assert s.ttl(k.view_of(), now) == .Missing
+        return
+    }
+    if m.get_view(k) is .Some(r) {
+        if s.get(k.view_of(), now) is .Some(v) {
+            assert value_bytes(v) == r.data
+        }
+        let want: Ttl = if r.deadline is .Some(at) { .At(at) } else { .Persistent }
+        assert s.ttl(k.view_of(), now) == want
+        let secs = (now / 1000).to_u64()
+        let idle: u64 = if secs > r.accessed { secs - r.accessed } else { 0 }
+        assert s.idle_seconds(k.view_of(), now) == .Some(idle)
+    }
+}
+
+fn check_scan(s: Store, m: Map<Vec<u8>, Ref>, now: i64, count: u64) {
+    let seen: Vec<Vec<u8>> = []
+    loop (cursor: u64 = 0, calls: u64 = 0) {
+        let next = s.scan(cursor, count, now) { k, _v, _t => seen.push(k.to_vec()) }
+        assert next >> 48 == 0
+        assert calls < 100000
+        if next == 0 {
+            break
+        }
+        assert next > cursor
+        continue(next, calls + 1)
+    }
+    // With nothing changing between calls, each live key comes up exactly once.
+    let distinct: Set<Vec<u8>> = Set.new()
+    for k in seen {
+        assert live(m, k, now)
+        assert distinct.insert(k.clone())
+    }
+    let expected: u64 = 0
+    let keys = m.keys_view()
+    for k in keys {
+        if live(m, k, now) {
+            expected += 1
+        }
+    }
+    assert distinct.len() == expected
+}
+
+fn expire_some(mut s: Store, mut m: Map<Vec<u8>, Ref>, now: i64, budget: u64) {
+    let gone: Vec<Vec<u8>> = []
+    let n = s.expire_due(now, budget) { k => gone.push(k.to_vec()) }
+    assert n == gone.len()
+    assert n <= budget
+    let latest: i64 = std.i64.MIN
+    for k in gone {
+        if m.get_view(k) is .Some(r) {
+            assert is_due(r, now)
+            let at = r.deadline ?? 0
+            assert at >= latest
+            latest = at
+        } else {
+            assert false
+        }
+        let _ = m.remove(k)
+    }
+    let keys = m.keys_view()
+    for k in keys {
+        if m.get_view(k) is .Some(r) {
+            if is_due(r, now) {
+                assert (r.deadline ?? 0) >= latest
+                // A large budget leaves nothing due behind.
+                assert budget < 1000000
+            }
+        }
+    }
+}
+
+fn run_model(seed: u64, mask: u64, steps: u64, pool: u64) {
+    let r = Rng { state: seed }
+    let s = Store.new(test_options(mask))
+    let m: Map<Vec<u8>, Ref> = Map.new()
+    let now: i64 = 1000
+    let deepest: u64 = 0
+    let merged = false
+    let segments_before: u64 = 1
+    for step in 0..steps {
+        // Alternate between growing and shrinking so that segments both split and merge.
+        let shrinking = (step / (pool * 4)) % 2 == 1
+        now += r.below(20).to_i64()
+        let k = pool_key(r.below(pool))
+        let at: i64 = now + r.below(6000).to_i64() - 500
+        let roll = r.below(100)
+        if shrinking && roll < 45 {
+            purge(mut m, k, now)
+            let had = m.remove(k).is_some()
+            assert s.remove(k.view_of(), now) == had
+        } else if roll < 45 {
+            purge(mut m, k, now)
+            let data = random_bytes(mut r)
+            let value = Value.from_bytes(data.view_of())
+            let choice = r.below(6)
+            let expiry: Expiry = if choice == 0 { .At(at) } else if choice == 1 { .Never } else { .Keep }
+            let old = if m.get_view(k) is .Some(e) { Option<Ref>.Some(copy_ref(e)) } else { Option<Ref>.None }
+            let existed = old.is_some()
+            let deadline: Option<i64> = if choice == 0 {
+                .Some(at)
+            } else if choice == 1 {
+                .None
+            } else if old is .Some(e) {
+                e.deadline
+            } else {
+                .None
+            }
+            let accessed = if old is .Some(e) { e.accessed } else { (now / 1000).to_u64() }
+            m.insert(k.clone(), Ref { data: data, deadline: deadline, accessed: accessed })
+            assert s.set(k.view_of(), value, expiry, now) == existed
+        } else if roll < 55 {
+            purge(mut m, k, now)
+            let had = m.remove(k).is_some()
+            assert s.remove(k.view_of(), now) == had
+        } else if roll < 63 {
+            purge(mut m, k, now)
+            let deadline: Option<i64> = if r.below(3) == 0 { .None } else { .Some(at) }
+            let there = m.contains(k)
+            if m.remove(k) is .Some(e) {
+                let next = Ref { data: e.data.clone(), deadline: deadline, accessed: e.accessed }
+                m.insert(k.clone(), next)
+            }
+            assert s.set_expiry(k.view_of(), deadline, now) == there
+        } else if roll < 71 {
+            let to = pool_key(r.below(pool))
+            purge(mut m, k, now)
+            let there = m.contains(k)
+            if there && k != to {
+                if m.remove(k) is .Some(e) {
+                    let _ = m.remove(to)
+                    m.insert(to.clone(), copy_ref(e))
+                }
+            }
+            assert s.rename(k.view_of(), to.view_of(), now) == there
+            check_key(s, m, to, now)
+        } else if roll < 79 {
+            purge(mut m, k, now)
+            let more = random_bytes(mut r)
+            let offset = r.below(40)
+            let overwrite = r.below(2) == 0
+            let there = m.contains(k)
+            if m.remove(k) is .Some(e) {
+                let data = e.data.clone()
+                if !overwrite {
+                    data.append_copy(more)
+                } else if more.len() > 0 {
+                    while data.len() < offset + more.len() {
+                        data.push(0)
+                    }
+                    for i in 0..more.len() {
+                        data[offset + i] = more[i]
+                    }
+                }
+                m.insert(k.clone(), Ref { data: data, deadline: e.deadline, accessed: e.accessed })
+            }
+            let changed = s.update(k.view_of(), now) { v =>
+                if overwrite {
+                    let _ = v.set_range(offset, more.view_of())
+                } else {
+                    let _ = v.append(more.view_of())
+                }
+            }
+            assert changed == there
+        } else if roll < 83 {
+            purge(mut m, k, now)
+            let there = m.contains(k)
+            if m.remove(k) is .Some(e) {
+                let secs = (now / 1000).to_u64()
+                m.insert(k.clone(), Ref { data: e.data.clone(), deadline: e.deadline, accessed: secs })
+            }
+            assert s.touch(k.view_of(), now) == there
+        } else if roll < 87 {
+            let picked = s.random_key(now)
+            if picked is .Some(p) {
+                assert live(m, p, now)
+            }
+            // It may have deleted expired keys it landed on.
+            let dropped: Vec<Vec<u8>> = []
+            let keys = m.keys_view()
+            for key in keys {
+                if !s.contains(key.view_of(), std.i64.MIN) {
+                    assert !live(m, key, now)
+                    dropped.push(key.clone())
+                }
+            }
+            for key in dropped {
+                let _ = m.remove(key)
+            }
+        } else if roll < 90 {
+            let budget: u64 = if r.below(4) == 0 { 1000000 } else { r.below(5) }
+            expire_some(mut s, mut m, now, budget)
+        } else if roll < 91 {
+            now += r.below(4000).to_i64()
+        }
+        check_key(s, m, k, now)
+        if s.next_deadline() is .Some(next) {
+            let keys = m.keys_view()
+            for key in keys {
+                if m.get_view(key) is .Some(e) {
+                    if e.deadline is .Some(d) {
+                        assert next <= d
+                    }
+                }
+            }
+        } else {
+            assert s.expiring_len() == 0
+        }
+        assert s.used_bytes() == s.recount_bytes()
+        if step % 101 == 0 {
+            check_structure(s)
+            check_totals(s, m)
+        }
+        if step % 977 == 0 {
+            check_scan(s, m, now, 1 + r.below(20))
+        }
+        if step % 7001 == 7000 {
+            let old = s.clear()
+            m = Map.new()
+            while !old.step(1) {}
+            check_totals(s, m)
+        }
+        deepest = std.num.max(deepest, s.table.bits)
+        if s.table.segs.len() < segments_before {
+            merged = true
+        }
+        segments_before = s.table.segs.len()
+    }
+    check_structure(s)
+    check_totals(s, m)
+    // The run is only worth something if the table grew and shrank.
+    assert deepest >= 2
+    assert merged
+}
+
+test "model: ordinary hashes" {
+    for seed in 0..4 {
+        run_model(seed, 18446744073709551615, 12000, 300)
+    }
+}
+
+test "model: 64 distinct hashes" {
+    run_model(11, 0xfc00_0000_0000_0000, 12000, 300)
+}
+
+test "model: one hash for every key" {
+    let r = Rng { state: 3 }
+    let s = Store.new(test_options(0))
+    for i in 0..500 {
+        let k = pool_key(i)
+        let _ = s.set(k.view_of(), .Int(i.to_i64()), .Keep, 0)
+    }
+    assert s.len() == 500
+    assert s.table.bits <= 11
+    check_structure(s)
+    for _n in 0..500 {
+        let i = r.below(500)
+        let k = pool_key(i)
+        let _ = s.remove(k.view_of(), 0)
+        assert !s.contains(k.view_of(), 0)
+    }
+    check_structure(s)
+    assert s.used_bytes() == s.recount_bytes()
+}

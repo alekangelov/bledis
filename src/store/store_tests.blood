@@ -1,0 +1,240 @@
+namespace bledis.store
+
+fn plain_store() -> Store {
+    Store.new(Options { seed: [1; 16] })
+}
+
+fn text_of(s: Store, k: [u8]) -> Vec<u8> {
+    if s.get(k, 0) is .Some(v) { value_bytes(v) } else { std.bytes.of_str("<missing>") }
+}
+
+test "only canonical decimals become integers" {
+    assert parse_canonical(b"0") == .Some(0)
+    assert parse_canonical(b"7") == .Some(7)
+    assert parse_canonical(b"-1") == .Some(-1)
+    assert parse_canonical(b"9223372036854775807") == .Some(std.i64.MAX)
+    assert parse_canonical(b"-9223372036854775808") == .Some(std.i64.MIN)
+    for bad in ["", "-", "-0", "007", "00", "+1", " 1", "1 ", "1.0", "0x1", "-01",
+        "9223372036854775808", "-9223372036854775809", "99999999999999999999",
+        "123456789012345678901"] {
+        let bytes = std.bytes.of_str(bad)
+        assert parse_canonical(bytes.view_of()).is_none()
+        let v = Value.from_bytes(bytes.view_of())
+        assert value_bytes(v) == bytes
+    }
+}
+
+test "empty and one mebibyte keys" {
+    let s = plain_store()
+    let big: Vec<u8> = Vec.filled(1048576, 'x')
+    assert !s.set(b"", .Int(1), .Keep, 0)
+    assert !s.set(big.view_of(), .Int(2), .Keep, 0)
+    assert s.get(b"", 0).is_some()
+    assert s.get(big.view_of(), 0).is_some()
+    assert s.used_bytes() > 1048576
+    assert s.used_bytes() == s.recount_bytes()
+    assert s.rename(big.view_of(), b"small", 0)
+    assert s.used_bytes() < 10000
+    assert s.remove(b"", 0)
+    assert s.remove(b"small", 0)
+    assert s.payload == 0
+}
+
+test "a value replaced by another type and changed in place" {
+    let s = plain_store()
+    let _ = s.set(b"k", .Int(-12), .Keep, 0)
+    assert s.update(b"k", 0) { v => let _ = v.append(b"!") }
+    assert text_of(s, b"k") == std.bytes.of_str("-12!")
+    assert s.set(b"k", Value.from_bytes(b"abc"), .Keep, 0)
+    assert s.update(b"k", 0) { v => let _ = v.set_range(5, b"de") }
+    assert text_of(s, b"k") == [97, 98, 99, 0, 0, 100, 101]
+    assert s.update(b"k", 0) { v => let _ = v.set_range(100, b"") }
+    assert text_of(s, b"k").len() == 7
+    assert s.set(b"k", .Int(5), .Keep, 0)
+    assert s.payload == 1
+    assert !s.update(b"missing", 0) { v => let _ = v.append(b"x") }
+    assert s.used_bytes() == s.recount_bytes()
+}
+
+test "rename onto itself keeps everything" {
+    let s = plain_store()
+    let _ = s.set(b"k", .Int(1), .At(50), 0)
+    assert s.rename(b"k", b"k", 10)
+    assert s.ttl(b"k", 10) == .At(50)
+    assert !s.rename(b"k", b"k", 50)
+    assert s.len() == 0
+    assert !s.rename(b"nope", b"nope", 0)
+}
+
+test "rename onto an expired key, and of an expired key" {
+    let s = plain_store()
+    let _ = s.set(b"a", .Int(1), .Keep, 0)
+    let _ = s.set(b"b", .Int(2), .At(5), 0)
+    assert s.rename(b"a", b"b", 10)
+    assert s.len() == 1
+    assert s.expiring_len() == 0
+    assert s.ttl(b"b", 10) == .Persistent
+    assert !s.rename(b"gone", b"b", 10)
+    assert s.contains(b"b", 10)
+}
+
+test "a deadline in the past" {
+    let s = plain_store()
+    let _ = s.set(b"k", .Int(1), .At(-5), 100)
+    assert !s.contains(b"k", 100)
+    assert s.len() == 1
+    assert s.next_deadline() == .Some(-5)
+    let gone: Vec<Vec<u8>> = []
+    assert s.expire_due(100, 10) { k => gone.push(k.to_vec()) } == 1
+    assert gone[0] == std.bytes.of_str("k")
+    assert s.len() == 0
+    assert s.next_deadline() == .None
+}
+
+test "deadlines at the limits of i64" {
+    let s = plain_store()
+    let _ = s.set(b"never", .Int(1), .At(std.i64.MAX), 0)
+    let _ = s.set(b"always", .Int(1), .At(std.i64.MIN), 0)
+    assert s.contains(b"never", std.i64.MAX - 1)
+    assert !s.contains(b"never", std.i64.MAX)
+    assert !s.contains(b"always", std.i64.MIN)
+    let n: u64 = 0
+    assert s.expire_due(0, 10) { _k => n += 1 } == 1
+    assert n == 1
+    assert s.next_deadline() == .Some(std.i64.MAX)
+    assert s.expire_due(std.i64.MAX, std.u64.MAX) { _k => n += 1 } == 1
+    assert s.len() == 0
+}
+
+test "expire_due honours its budget and survives stale items" {
+    let s = plain_store()
+    for i in 0..100 {
+        let k = scan_key("k", i)
+        for at in 0..20 {
+            let _ = s.set(k.view_of(), .Int(1), .At(1000 + at.to_i64()), 0)
+        }
+    }
+    assert s.heap.len() <= 264
+    let n: u64 = 0
+    assert s.expire_due(2000, 0) { _k => n += 1 } == 0
+    assert s.expire_due(2000, 7) { _k => n += 1 } <= 7
+    loop (calls: u64 = 0) {
+        assert calls < 1000
+        let got = s.expire_due(2000, 7) { _k => n += 1 }
+        if got == 0 && s.len() == 0 {
+            break
+        }
+        continue(calls + 1)
+    }
+    assert n == 100
+    assert s.heap.len() <= 64
+}
+
+test "touch records whole seconds" {
+    let s = plain_store()
+    let _ = s.set(b"k", .Int(1), .Keep, 5000)
+    assert s.idle_seconds(b"k", 12999) == .Some(7)
+    assert s.touch(b"k", 12999)
+    assert s.idle_seconds(b"k", 13000) == .Some(1)
+    assert s.idle_seconds(b"missing", 13000) == .None
+}
+
+test "clear can be freed in steps" {
+    let s = Store.new(Options { seed: [1; 16], split_at: 8 })
+    for i in 0..1000 {
+        let k = scan_key("k", i)
+        let _ = s.set(k.view_of(), .Int(1), .At(99), 0)
+    }
+    let old = s.clear()
+    assert s.len() == 0 && s.expiring_len() == 0
+    assert s.used_bytes() == s.recount_bytes()
+    let steps: u64 = 0
+    while !old.step(10) {
+        steps += 1
+    }
+    assert steps > 5
+    assert !s.set(b"k", .Int(1), .Keep, 0)
+}
+
+/// Draws `draws` times from `keys` keys and requires every count to be near the mean.
+fn draw_evenly(keys: u64, draws: u64, low: u64, high: u64) {
+    let s = plain_store()
+    for i in 0..keys {
+        let k = scan_key("k", i)
+        let _ = s.set(k.view_of(), .Int(1), .Keep, 0)
+    }
+    let hits: Map<Vec<u8>, u64> = Map.new()
+    for _i in 0..draws {
+        if s.random_key(0) is .Some(k) {
+            let n: u64 = if hits.get_view(k) is .Some(c) { c } else { 0 }
+            hits.insert(k, n + 1)
+        } else {
+            assert false
+        }
+    }
+    assert hits.len() == keys
+    for n in hits.values_view() {
+        assert n >= low && n <= high
+    }
+}
+
+test "random keys are close to uniform" {
+    draw_evenly(50, 50000, 850, 1150)
+    draw_evenly(3000, 600000, 130, 280)
+}
+
+test "random_key skips and deletes expired keys" {
+    let s = plain_store()
+    assert s.random_key(0).is_none()
+    for i in 0..50 {
+        let k = scan_key("k", i)
+        let _ = s.set(k.view_of(), .Int(1), .At(10), 0)
+    }
+    let _ = s.set(b"live", .Int(1), .Keep, 0)
+    for _i in 0..20 {
+        assert s.random_key(10) == .Some(std.bytes.of_str("live"))
+    }
+    assert s.remove(b"live", 10)
+    assert s.random_key(10).is_none()
+    assert s.len() == 0
+}
+
+// Copying the value on any of these steps would move hundreds of gigabytes and hit the test
+// timeout.
+@timeout(ms: 20000)
+test "reading and changing a large value does not copy it" {
+    let s = plain_store()
+    let big: Vec<u8> = Vec.filled(4194304, 'x')
+    let _ = s.set(b"k", Value.from_bytes(big.view_of()), .Keep, 0)
+    let total: u64 = 0
+    for i in 0..100000 {
+        assert s.update(b"k", 0) { v => let _ = v.append(b"y") }
+        assert s.update(b"k", 0) { v => let _ = v.set_range(i, b"z") }
+        if s.get(b"k", 0) is .Some(v) {
+            total += v.heap_len()
+        }
+        assert s.ttl(b"k", 0) == .Persistent
+    }
+    let _ = s.scan(0, 10, 0) { _k, v, _t => total += v.heap_len() }
+    assert total > 0
+    assert s.used_bytes() == s.recount_bytes()
+}
+
+test "for_each visits every live key once, in bucket order" {
+    let s = Store.new(Options { seed: [1; 16], split_at: 8 })
+    for i in 0..500 {
+        let k = scan_key("k", i)
+        let expiry: Expiry = if i % 5 == 0 { .At(10) } else { .Keep }
+        let _ = s.set(k.view_of(), .Int(1), expiry, std.i64.MAX)
+    }
+    let seen: Set<Vec<u8>> = Set.new()
+    let last: u64 = 0
+    s.for_each(10) { k, _v, _t =>
+        assert seen.insert(k.to_vec())
+        // The top bits that name a bucket at the shallowest depth never go backwards.
+        let position = s.sip.hash13(k) >> 58
+        assert position >= last
+        last = position
+    }
+    assert seen.len() == 400
+}

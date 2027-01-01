@@ -1,0 +1,252 @@
+/// Extendible hashing in hash order. The directory is indexed by the top `bits` bits of a hash.
+/// A segment of depth `d` covers every hash starting with its `d`-bit prefix, and the next six
+/// bits pick one of its buckets, so walking the buckets in order walks the hashes in order.
+/// Segments split and merge one at a time, so the table never rehashes as a whole.
+namespace bledis.store
+
+pub const BUCKET_BITS: u64 = 6
+pub const BUCKETS: u64 = 64
+
+/// The deepest a segment may go. A cursor holds the top 48 hash bits, which must be able to name
+/// the start of any bucket.
+pub const DEPTH_LIMIT: u64 = 42
+
+pub struct Entry {
+    pub hash: u64,
+    /// Absolute milliseconds. Means nothing unless `expires`.
+    pub deadline: i64,
+    pub expires: bool,
+    pub accessed: u32,
+    pub key: Vec<u8>,
+    pub value: Value,
+}
+
+pub struct Segment {
+    pub depth: u64,
+    pub prefix: u64,
+    pub count: u64,
+    pub buckets: Vec<Vec<Entry>>,
+}
+
+/// Where an entry is. Any insert or removal makes it stale.
+@derive(Copy)
+pub struct Pos {
+    pub seg: u64,
+    pub bucket: u64,
+    pub slot: u64,
+}
+
+pub struct Table {
+    pub dir: Vec<u32>,
+    pub bits: u64,
+    pub segs: Vec<Segment>,
+    /// How many segments have each depth, to know when the directory can halve.
+    pub at_depth: Vec<u64>,
+    pub len: u64,
+    pub split_at: u64,
+    pub merge_at: u64,
+    pub max_depth: u64,
+}
+
+/// The bucket of `h` in a segment of depth `depth`.
+@inline @overflow(wrap)
+pub fn bucket_of(h: u64, depth: u64) -> u64 {
+    (h << depth) >> 58
+}
+
+fn Segment.new(depth: u64, prefix: u64) -> Segment {
+    let buckets: Vec<Vec<Entry>> = Vec.with_capacity(BUCKETS)
+    for _i in 0..BUCKETS {
+        buckets.push([])
+    }
+    Segment { depth: depth, prefix: prefix, count: 0, buckets: buckets }
+}
+
+fn Segment.put(mut g: Segment, move e: Entry) {
+    let b = bucket_of(e.hash, g.depth)
+    // Left to itself, the first push reserves room for seven entries, most of which an average
+    // bucket never uses.
+    if g.buckets[b].len() == g.buckets[b].cap() {
+        g.buckets[b].reserve(1)
+    }
+    g.buckets[b].push(e)
+    g.count += 1
+}
+
+/// Moves every entry of `from` into `a`, or into `b` if the hash bit after the first `depth` is set.
+@overflow(wrap)
+fn spill(mut from: Vec<Vec<Entry>>, depth: u64, mut a: Segment, mut b: Segment) {
+    for i in 0..from.len() {
+        while from[i].len() > 0 {
+            let e = from[i].swap_remove(from[i].len() - 1) catch { std.NotFound {} => return }
+            if (e.hash << depth) >> 63 == 0 {
+                a.put(e)
+            } else {
+                b.put(e)
+            }
+        }
+    }
+}
+
+fn drain_into(mut from: Vec<Vec<Entry>>, mut into: Segment) {
+    for i in 0..from.len() {
+        while from[i].len() > 0 {
+            let e = from[i].swap_remove(from[i].len() - 1) catch { std.NotFound {} => return }
+            into.put(e)
+        }
+    }
+}
+
+pub fn Table.new(split_at: u64, max_depth: u64) -> Table {
+    let t = Table {
+        dir: [],
+        bits: 0,
+        segs: [],
+        at_depth: Vec.filled(DEPTH_LIMIT + 1, 0),
+        len: 0,
+        split_at: std.num.max(split_at, 4),
+        merge_at: std.num.max(split_at, 4) / 4,
+        max_depth: std.num.min(max_depth, DEPTH_LIMIT),
+    }
+    t.dir.push(0)
+    t.segs.push(Segment.new(0, 0))
+    t.at_depth[0] = 1
+    t
+}
+
+@inline
+pub fn Table.dir_index(t: Table, h: u64) -> u64 {
+    if t.bits == 0 { 0 } else { h >> (64 - t.bits) }
+}
+
+@inline
+pub fn Table.segment_of(t: Table, h: u64) -> u64 {
+    t.dir[t.dir_index(h)].to_u64()
+}
+
+pub fn Table.find(t: Table, h: u64, key: [u8]) -> Option<Pos> {
+    let seg = t.segment_of(h)
+    let bucket = bucket_of(h, t.segs[seg].depth)
+    let slot: u64 = 0
+    for e in t.segs[seg].buckets[bucket] {
+        if e.hash == h && e.key.view_of() == key {
+            return .Some(Pos { seg: seg, bucket: bucket, slot: slot })
+        }
+        slot += 1
+    }
+    .None
+}
+
+/// Points every directory slot under the segment at it.
+@overflow(wrap)
+fn Table.point(mut t: Table, seg: u64) {
+    let spread = t.bits - t.segs[seg].depth
+    let first = t.segs[seg].prefix << spread
+    let id: u32 = seg.to_u32()
+    for i in 0..(1 << spread) {
+        t.dir[first + i] = id
+    }
+}
+
+/// Adds an entry whose key is not in the table.
+pub fn Table.insert(mut t: Table, move e: Entry) {
+    let h = e.hash
+    let seg = t.segment_of(h)
+    t.segs[seg].put(e)
+    t.len += 1
+    if t.segs[seg].count > t.split_at && t.may_split(seg) {
+        t.split(seg)
+    }
+}
+
+/// Doubling the directory is refused once it is far larger than the population warrants, which
+/// happens only when hashes collide or nearly do. Those buckets then just grow longer, so equal
+/// hashes can neither loop nor blow up the directory.
+@overflow(wrap)
+fn Table.may_split(t: Table, seg: u64) -> bool {
+    let depth = t.segs[seg].depth
+    if depth >= t.max_depth {
+        return false
+    }
+    depth < t.bits || (2 << t.bits) <= std.num.max(64, t.len * 32 / t.split_at)
+}
+
+@overflow(wrap)
+fn Table.split(mut t: Table, seg: u64) {
+    let depth = t.segs[seg].depth
+    let prefix = t.segs[seg].prefix
+    if depth == t.bits {
+        let wider: Vec<u32> = Vec.with_capacity(t.dir.len() * 2)
+        for id in t.dir {
+            wider.push(id)
+            wider.push(id)
+        }
+        t.dir = wider
+        t.bits += 1
+    }
+    let low = Segment.new(depth + 1, prefix * 2)
+    let high = Segment.new(depth + 1, prefix * 2 + 1)
+    let old = std.mem.replace(mut t.segs[seg].buckets, [])
+    spill(mut old, depth, mut low, mut high)
+    t.segs[seg] = low
+    t.segs.push(high)
+    t.at_depth[depth] -= 1
+    t.at_depth[depth + 1] += 2
+    t.point(seg)
+    t.point(t.segs.len() - 1)
+}
+
+/// Takes an entry out, merging segments that have become nearly empty.
+pub fn Table.remove(mut t: Table, p: Pos) -> Option<Entry> {
+    let e = t.segs[p.seg].buckets[p.bucket].swap_remove(p.slot) catch { std.NotFound {} => return .None }
+    t.segs[p.seg].count -= 1
+    t.len -= 1
+    t.merge(p.seg)
+    .Some(e)
+}
+
+/// Merges a segment with its buddy while the two together hold at most a quarter of what makes a
+/// segment split, so one that has just merged is far from splitting again.
+@overflow(wrap)
+fn Table.merge(mut t: Table, start: u64) {
+    let seg = start
+    while t.segs[seg].depth > 0 {
+        let depth = t.segs[seg].depth
+        let prefix = t.segs[seg].prefix
+        let buddy = t.dir[(prefix ^ 1) << (t.bits - depth)].to_u64()
+        if t.segs[buddy].depth != depth || t.segs[seg].count + t.segs[buddy].count > t.merge_at {
+            return
+        }
+        let joined = Segment.new(depth - 1, prefix >> 1)
+        let mine = std.mem.replace(mut t.segs[seg].buckets, [])
+        let theirs = std.mem.replace(mut t.segs[buddy].buckets, [])
+        drain_into(mut mine, mut joined)
+        drain_into(mut theirs, mut joined)
+        t.segs[seg] = joined
+        t.at_depth[depth] -= 2
+        t.at_depth[depth - 1] += 1
+        // Keep the segment list dense: the last one takes the buddy's place.
+        let last = t.segs.len() - 1
+        let gone = t.segs.swap_remove(buddy) catch { std.NotFound {} => return }
+        let _ = gone
+        if seg == last {
+            seg = buddy
+        }
+        t.point(seg)
+        if buddy < t.segs.len() && buddy != seg {
+            t.point(buddy)
+        }
+        t.shrink()
+    }
+}
+
+fn Table.shrink(mut t: Table) {
+    while t.bits > 0 && t.at_depth[t.bits] == 0 {
+        let narrow: Vec<u32> = Vec.with_capacity(t.dir.len() / 2)
+        for i in 0..(t.dir.len() / 2) {
+            narrow.push(t.dir[i * 2])
+        }
+        t.dir = narrow
+        t.bits -= 1
+    }
+}

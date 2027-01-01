@@ -1,0 +1,109 @@
+/// What a key holds. Integers are kept as numbers so that counters need no parsing, but only
+/// when the number prints back as exactly the bytes that were stored.
+namespace bledis.store
+
+/// Later types become further variants.
+pub enum Value {
+    Int(i64)
+    Str(std.bytes.Bytes)
+}
+
+/// The number `data` spells, if printing that number gives `data` again. So "007", "+1", "-0"
+/// and anything outside `i64` are `None` and stay byte strings.
+@overflow(wrap)
+pub fn parse_canonical(data: [u8]) -> Option<i64> {
+    let n: u64 = data.len
+    if n == 0 || n > 20 {
+        return .None
+    }
+    let negative = data[0] == '-'
+    let start: u64 = if negative { 1 } else { 0 }
+    if start == n || (data[start] == '0' && (negative || n > 1)) {
+        return .None
+    }
+    // Accumulate below zero, where `i64` has room for one more value than above.
+    let acc: i64 = 0
+    for i in start..n {
+        let c = data[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let digit: i64 = (c - '0').to_i64()
+        if acc < -922337203685477580 || (acc == -922337203685477580 && digit > 8) {
+            return .None
+        }
+        acc = acc * 10 - digit
+    }
+    if negative {
+        .Some(acc)
+    } else if acc == std.i64.MIN {
+        .None
+    } else {
+        .Some(0 - acc)
+    }
+}
+
+/// The value for bytes a client sent.
+pub fn Value.from_bytes(data: [u8]) -> Value {
+    if parse_canonical(data) is .Some(n) {
+        return .Int(n)
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len)
+    out.push_bytes(data)
+    .Str(out)
+}
+
+/// Appends the value's byte form to `out`.
+pub fn Value.write_to(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Int(n) => out.push_i64(n),
+        .Str(b) => out.push_bytes(b.view_of()),
+    }
+}
+
+/// Bytes held on the heap on behalf of this value.
+pub fn Value.heap_len(v: Value) -> u64 {
+    match v {
+        .Int(_) => 0,
+        .Str(b) => b.len(),
+    }
+}
+
+/// Takes the string out of `v`, converting a number to its text, and leaves a placeholder.
+priv fn Value.take_string(mut v: Value) -> std.bytes.Bytes {
+    match move std.mem.replace(mut v, .Int(0)) {
+        .Int(n) => {
+            let out = std.bytes.Bytes.new()
+            out.push_i64(n)
+            out
+        },
+        .Str(b) => b,
+    }
+}
+
+/// Appends in place with amortized growth, and returns the new length. The result stays a string
+/// even if it now spells a number.
+pub fn Value.append(mut v: Value, data: [u8]) -> u64 {
+    let b = v.take_string()
+    b.push_bytes(data)
+    let n = b.len()
+    v = .Str(b)
+    n
+}
+
+/// Overwrites from `offset`, padding with zero bytes up to it, and returns the new length.
+/// Empty `data` changes nothing. The caller limits `offset`.
+pub fn Value.set_range(mut v: Value, offset: u64, data: [u8]) -> u64 {
+    let b = v.take_string()
+    if data.len > 0 {
+        while b.len() < offset {
+            b.push_byte(0)
+        }
+        let inside = std.num.min(data.len, b.len() - offset)
+        b.copy_from_slice(offset, data, 0, inside)
+        b.push_bytes(data[inside..data.len])
+    }
+    let n = b.len()
+    v = .Str(b)
+    n
+}
