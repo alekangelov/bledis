@@ -7,10 +7,12 @@ Read this first in a new session, then `docs/PLAN.md` for the design.
 - Current milestone: 1, core server.
 - Done: toolchain, project scaffold, survey of existing projects, plan, TCP echo server.
 - Commands for Milestone 1 are listed in `docs/M1-COMMANDS.md`.
-- In progress, in parallel: RESP2 parser on branch `resp`, key store on branch `store`. Each has a
-  git worktree in the session's scratch folder. If that folder is gone, run `git worktree prune`
-  and continue from the branch. Review, then merge both into `main`.
-- Next: the command layer, which needs per-connection state in `bledis.net.Handler`.
+- Merged: RESP2 parser (`src/resp`) and the first key store (`src/store`).
+- In progress: branch `store` tries a flatter segment layout and reports expired keys; branch `cmd`
+  builds sessions, the command table, the first commands and the comparison tests. Their worktrees
+  are in the session's scratch folder. If that is gone, run `git worktree prune` and continue from
+  the branch; work not yet committed there is lost.
+- Next: the remaining Milestone 1 commands, split by file, each compared with Redis 8.12.2.
 - Known gap: the event loop does not cap a client's input buffer. The protocol layer must do it.
 
 ## Setup on this machine
@@ -34,6 +36,9 @@ The disk is 98% full, with about 11 GB free. Check space before the crash tests 
 blood check && blood lint && blood test
 blood build -o build/bledis
 python3 tests/echo_test.py build/bledis
+python3 tests/resp_diff.py
+tools/resp_tool.sh fuzz 0 1000000
+tools/store_bench/run.sh
 ```
 
 ## Rules to keep
@@ -43,6 +48,13 @@ python3 tests/echo_test.py build/bledis
 - Never weaken a test, and never invent a benchmark number.
 - Do not read or copy Redis source code.
 - Stop after Milestone 4 and show the result.
+
+## Design notes
+
+- Loop turn: execute for all ready clients, then sync the log once, then send replies.
+- The log records results with absolute times, not the original requests.
+- Redis differences in the parser: at most 1,048,576 arguments, strict 64 KiB lines, 1 GiB per
+  request. They are listed in `tests/resp_diff.py`, except the last, which is not compared.
 
 ## Blood notes
 
