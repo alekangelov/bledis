@@ -1,0 +1,128 @@
+/// Test-only programs around the parser, built by `tools/resp_tool.sh`.
+///
+///   parse [CHUNK]       parses stdin, CHUNK bytes at a time, and answers PING and ECHO the way
+///                       Redis does. Exit 3 means the connection would be closed.
+///   fuzz FIRST COUNT    runs COUNT fuzz cases from seed FIRST, printing each batch's first seed
+///   trace FIRST COUNT   the same, printing every seed, to find the case behind a crash
+namespace bledis.resp_tool
+
+priv fn lower_equals(data: [u8], name: str) -> bool {
+    if data.len() != name.len() {
+        return false
+    }
+    for i in 0..data.len() {
+        let b = data[i]
+        let folded = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if folded != name.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_all(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_bytes(data)
+}
+
+/// Just enough of a command layer to make parsed arguments visible in replies.
+priv fn answer(p: bledis.resp.Parser, input: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    let first = p.args[0]
+    let name = input.view_range(first.offset, first.offset + first.len)
+    let count = p.args.len()
+    if lower_equals(name, "ping") && count == 1 {
+        bledis.resp.simple_string(mut out, std.bytes.of_str("PONG"))
+    } else if lower_equals(name, "echo") {
+        if count == 2 {
+            let a = p.args[1]
+            bledis.resp.bulk(mut out, input.view_range(a.offset, a.offset + a.len))
+        } else {
+            bledis.resp.error_reply(mut out, std.bytes.of_str("ERR wrong number of arguments for 'echo' command"))
+        }
+    } else {
+        let message = std.bytes.Bytes.new()
+        message.push_str("ERR unknown command '")
+        push_all(mut message, name)
+        message.push_str("'")
+        if count > 1 {
+            message.push_str(", with args beginning with: ")
+            for i in 1..count {
+                let a = p.args[i]
+                message.push_byte('\'')
+                push_all(mut message, input.view_range(a.offset, a.offset + a.len))
+                message.push_str("' ")
+            }
+        }
+        bledis.resp.error_reply(mut out, message.view_of())
+    }
+}
+
+/// Returns the exit code: 3 if the parser failed, else 0.
+priv fn parse(data: [u8], chunk: u64, mut out: std.bytes.Bytes) -> u8 {
+    let p = bledis.resp.Parser.new(bledis.resp.Limits.standard())
+    let input = std.bytes.Bytes.new()
+    let fed: u64 = 0
+    while fed < data.len() {
+        let upto = if data.len() - fed > chunk { fed + chunk } else { data.len() }
+        input.push_bytes(data[fed..upto])
+        fed = upto
+        loop {
+            match p.next(mut input) {
+                .Command => answer(p, input, mut out),
+                .NeedMore => break,
+                .Failed { error } => {
+                    bledis.resp.write_protocol_error(mut out, error)
+                    return 3
+                },
+            }
+        }
+        p.compact(mut input)
+    }
+    0
+}
+
+priv fn number(args: Vec<str>, at: u64, fallback: u64) -> u64 {
+    if at >= args.len() {
+        return fallback
+    }
+    std.num.parse_u64(args[at]) ?? fallback
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: parse [CHUNK] | fuzz FIRST COUNT | trace FIRST COUNT")
+            return 2
+        }
+        try {
+            if args[0] == "parse" {
+                let data = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+                let chunk = number(args, 1, std.u64.MAX)
+                let out = std.bytes.Bytes.new()
+                let code = parse(data, if chunk == 0 { 1 } else { chunk }, mut out)
+                std.sys.Stdio.write_out(out.view_of())?
+                code
+            } else {
+                let first = number(args, 1, 0)
+                let count = number(args, 2, 1000000)
+                let every: u64 = if args[0] == "trace" { 1 } else { 100000 }
+                let timer = std.time.Timer.start()
+                for i in 0..count {
+                    let seed = first + i
+                    if i % every == 0 {
+                        std.sys.Stdio.eprintln("at seed $seed")
+                    }
+                    if !bledis.resp.fuzz_case(seed, false) {
+                        std.sys.Stdio.eprintln("FAILED: case seed $seed")
+                        return 1
+                    }
+                }
+                let ms = timer.elapsed_ms()
+                std.sys.Stdio.eprintln("$count cases from seed $first passed in $ms ms")
+                0
+            }
+        } catch {
+            std.sys.IoError { .. } => 1,
+        }
+    }
+}
