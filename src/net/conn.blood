@@ -1,0 +1,134 @@
+/// One client connection: its descriptor, its two buffers, and the byte moving between them and
+/// the socket. Nothing here knows what the bytes mean.
+namespace bledis.net
+
+/// Reading stops while this much output is waiting, so a client that never reads cannot make the
+/// server hold more than this plus what one read produced.
+pub const OUTPUT_CAP: u64 = 1048576
+
+/// The most one read takes. One read per event keeps a fast client from starving the others.
+pub const READ_CHUNK: u64 = 65536
+
+/// What the handler wants done with the connection. `Close` still sends the pending output.
+@derive(Copy, Eq)
+pub enum Verdict {
+    Keep
+    Close
+}
+
+/// The protocol. `input` holds everything received and not yet consumed; the handler consumes
+/// what it used and appends any answer to `output`.
+pub trait Handler {
+    fn on_bytes(mut h: Self, mut input: std.bytes.Bytes, mut output: std.bytes.Bytes) -> Verdict;
+}
+
+/// What a socket is watched for, given its pending output and whether reading has finished.
+@derive(Copy, Eq)
+pub struct Wants {
+    pub read: bool,
+    pub write: bool,
+}
+
+/// A connection that wants neither has nothing left to do and can be closed.
+pub fn wants(pending: u64, done_reading: bool) -> Wants {
+    Wants { read: !done_reading && pending < OUTPUT_CAP, write: pending > 0 }
+}
+
+pub fn interest_of(w: Wants) -> std.sys.Interest {
+    if w.read && w.write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else if w.write {
+        std.sys.Interest.of(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+}
+
+pub struct Conn {
+    pub fd: std.os.Fd,
+    pub input: std.bytes.Bytes,
+    pub output: std.bytes.Bytes,
+    /// Set on end of stream, a `Close` verdict or shutdown. The socket stays open until the
+    /// output drains, which is what lets a half-closed client still receive its answer.
+    pub done_reading: bool,
+    /// What the queue currently watches, to skip the system call when nothing changes.
+    pub watched: Wants,
+    pub dead: bool,
+}
+
+pub fn Conn.new(move fd: std.os.Fd) -> Conn {
+    Conn {
+        fd: move fd,
+        input: std.bytes.Bytes.new(),
+        output: std.bytes.Bytes.new(),
+        done_reading: false,
+        watched: Wants { read: true, write: false },
+        dead: false,
+    }
+}
+
+/// Whether an error only means "try again later".
+pub fn is_transient(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .WouldBlock => true,
+        .Other(code) => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// Reads once and hands what arrived to the handler.
+pub fn Conn.fill<H: Handler>(mut c: Conn, mut handler: H) needs { std.sys.Net } {
+    try {
+        let n = std.sys.Net.recv_upto(c.fd, mut c.input, READ_CHUNK)?
+        if n == 0 {
+            c.done_reading = true
+        } else if handler.on_bytes(mut c.input, mut c.output) == .Close {
+            c.done_reading = true
+        }
+    } catch {
+        err => {
+            if !is_transient(err) {
+                c.dead = true
+            }
+        },
+    }
+}
+
+/// Writes pending output until it is gone or the socket is full, and keeps the rest.
+pub fn Conn.flush(mut c: Conn) needs { std.sys.Net } {
+    let sent = loop (at: u64 = 0) {
+        if at == c.output.len() {
+            break at
+        }
+        let step: Option<u64> = try {
+            .Some(std.sys.Net.send_from(c.fd, c.output, at)?)
+        } catch {
+            err => {
+                if !is_transient(err) {
+                    c.dead = true
+                }
+                .None
+            },
+        }
+        match step {
+            .Some(n) => continue(at + n),
+            .None => break at,
+        }
+    }
+    c.output.consume(sent)
+}
+
+test "reading pauses at the output cap and resumes below it" {
+    assert wants(0, false).read
+    assert !wants(0, false).write
+    assert wants(OUTPUT_CAP - 1, false).read
+    assert !wants(OUTPUT_CAP, false).read
+    assert wants(OUTPUT_CAP, false).write
+}
+
+test "a finished reader is only written to, then has nothing left" {
+    assert !wants(5, true).read
+    assert wants(5, true).write
+    assert !wants(0, true).read
+    assert !wants(0, true).write
+}

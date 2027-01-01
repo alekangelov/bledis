@@ -1,13 +1,146 @@
+/// Bledis, so far an echo server: command line parsing and the handler it runs.
 namespace bledis
 
-pub fn greet() -> str {
-    "hello from bledis\n"
+pub const DEFAULT_PORT: u16 = 6379
+
+@derive(Copy)
+pub struct Options {
+    pub ip: std.sys.Ipv4Addr,
+    pub port: u16,
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(greet())?
+pub struct BadFlags {
+    pub why: str,
 }
 
-test "greets" {
-    assert greet() == "hello from bledis\n"
+priv fn parse_port(text: str) -> u16 fails { BadFlags } {
+    let n = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail BadFlags { why: "invalid port '$text'" },
+        std.Overflow {} => fail BadFlags { why: "invalid port '$text'" },
+    }
+    if n > std.u16.MAX.to_u64() {
+        fail BadFlags { why: "invalid port '$text'" }
+    }
+    n.to_u16()
+}
+
+priv fn parse_ip(text: str) -> std.sys.Ipv4Addr fails { BadFlags } {
+    try {
+        std.sys.Ipv4Addr.parse(text)?
+    } catch {
+        std.Malformed { .. } => fail BadFlags { why: "invalid IPv4 address '$text'" },
+    }
+}
+
+/// `--port N` and `--bind ADDR`, each followed by its value. A repeated flag keeps the last one.
+pub fn parse_flags(args: Vec<str>) -> Options fails { BadFlags } {
+    let options = Options { ip: std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), port: DEFAULT_PORT }
+    loop (i: u64 = 0) {
+        if i == args.len() {
+            break
+        }
+        let flag = args.get_cloned(i) ?? ""
+        if flag != "--port" && flag != "--bind" {
+            fail BadFlags { why: "unknown argument '$flag'" }
+        }
+        if i + 1 == args.len() {
+            fail BadFlags { why: "$flag needs a value" }
+        }
+        let value = args.get_cloned(i + 1) ?? ""
+        if flag == "--port" {
+            options.port = parse_port(value)?
+        } else {
+            options.ip = parse_ip(value)?
+        }
+        continue(i + 2)
+    }
+    options
+}
+
+@derive(Copy)
+pub struct Echo {}
+
+impl bledis.net.Handler for Echo {
+    fn on_bytes(mut e: Echo, mut input: std.bytes.Bytes, mut output: std.bytes.Bytes) -> bledis.net.Verdict {
+        output.push_bytes(input.view_of())
+        input.clear()
+        .Keep
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn run(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock } {
+    let ip = options.ip.text()
+    try {
+        let listener = bledis.net.open(options.ip, options.port)?
+        let port = listener.port
+        // Written straight to the descriptor, so a reader on a pipe sees it at once. A closed
+        // stdout is no reason to stop serving.
+        std.sys.Stdio.write_out("bledis: listening on $ip:$port\n") ?? ()
+        let echo = Echo {}
+        bledis.net.serve(move listener, mut echo)?
+        0
+    } catch {
+        err => {
+            say("bledis: $ip:${options.port}: $err")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock } {
+    try {
+        run(parse_flags(std.os.args())?)
+    } catch {
+        BadFlags { why } => {
+            say("bledis: $why")
+            say("usage: bledis [--port N] [--bind ADDR]")
+            2
+        },
+    }
+}
+
+priv fn parsed(args: Vec<str>) -> str {
+    try {
+        let o = parse_flags(args)?
+        "${o.ip.text()}:${o.port}"
+    } catch {
+        BadFlags { why } => why.clone(),
+    }
+}
+
+test "flags default to loopback and 6379" {
+    assert parsed([]) == "127.0.0.1:6379"
+}
+
+test "flags set port and address" {
+    assert parsed(["--port", "0", "--bind", "0.0.0.0"]) == "0.0.0.0:0"
+    assert parsed(["--port", "65535"]) == "127.0.0.1:65535"
+}
+
+test "flags are rejected with a reason" {
+    assert parsed(["--nope"]) == "unknown argument '--nope'"
+    assert parsed(["--port"]) == "--port needs a value"
+    assert parsed(["--port", "65536"]) == "invalid port '65536'"
+    assert parsed(["--port", "-1"]) == "invalid port '-1'"
+    assert parsed(["--port", ""]) == "invalid port ''"
+    assert parsed(["--bind", "localhost"]) == "invalid IPv4 address 'localhost'"
+}
+
+test "echo moves input to output" {
+    let echo = Echo {}
+    let input = std.bytes.Bytes.new()
+    let output = std.bytes.Bytes.new()
+    input.push_byte(0)
+    input.push_byte(255)
+    let verdict = echo.on_bytes(mut input, mut output)
+    assert verdict == .Keep
+    assert input.len() == 0
+    assert output.len() == 2
+    assert output.byte(1) == 255
 }

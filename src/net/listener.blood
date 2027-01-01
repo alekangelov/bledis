@@ -1,0 +1,46 @@
+/// Setting up what the event loop waits on, before the caller announces that it is ready.
+namespace bledis.net
+
+/// Tokens no client key can take: a key is a generation in the high half and a slot in the low
+/// half, and a slot would need 2^31 reuses to reach the top bit.
+pub const LISTENER_TOKEN: u64 = 9223372036854775808
+pub const SIGNAL_TOKEN: u64 = 9223372036854775809
+
+/// Large enough that a burst of several hundred connects is not dropped and retried.
+const BACKLOG: i32 = 1024
+
+pub linear struct Listener {
+    pub fd: std.os.Fd,
+    pub poll: std.sys.Poller,
+    pub signals: std.sys.SignalWatcher,
+    /// The port in use, which differs from the requested one when that was 0.
+    pub port: u16,
+}
+
+/// Binds, listens, and starts watching the listener and the termination signals. Signals are
+/// watched from here so that one sent right after the ready line is not lost.
+pub fn open(
+    ip: std.sys.Ipv4Addr,
+    port: u16,
+) -> Listener needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    let options = std.sys.ListenOptions { backlog: BACKLOG }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), options)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let bound = std.sys.Net.local_port(fd)?
+    let poll = std.sys.Poll.open()?
+    errdefer std.sys.Poll.close(mut poll) ?? ()
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    errdefer std.sys.Signals.close(move signals) ?? ()
+    watch_listener(mut poll, fd.borrow().raw_fd())?
+    if std.sys.Signals.poll_fd(signals) is .Some(sfd) {
+        let token = std.sys.Token { raw: SIGNAL_TOKEN }
+        std.sys.Poll.register(mut poll, sfd.raw_fd(), token, std.sys.Interest.of(.Readable))?
+    }
+    Listener { fd: move fd, poll: move poll, signals: move signals, port: bound }
+}
+
+pub fn watch_listener(mut poll: std.sys.Poller, raw: i32) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let token = std.sys.Token { raw: LISTENER_TOKEN }
+    std.sys.Poll.register(mut poll, raw, token, std.sys.Interest.of(.Readable))?
+}

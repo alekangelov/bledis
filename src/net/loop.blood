@@ -1,0 +1,252 @@
+/// The event loop: one thread, every socket non-blocking, one readiness queue. Connections live
+/// in a `std.SlotMap`, whose generational keys are the poll tokens. Lookup is O(1), and an event
+/// still queued for a closed connection misses, even if a new one has taken its descriptor.
+namespace bledis.net
+
+/// How long accepting stays off after it failed for lack of a resource. The pending connection
+/// keeps the listener readable, so watching it straight away would spin.
+const ACCEPT_RETRY_MS: u64 = 100
+
+/// How long shutdown waits for clients to take their pending output.
+const DRAIN_MS: u64 = 1000
+
+const NS_PER_MS: u64 = 1000000
+
+/// Why a connection is being looked at.
+@derive(Copy, Eq)
+enum Cause {
+    /// Something may be waiting to be read.
+    Input
+    /// Only the socket's room to write changed.
+    Room
+    /// The server is stopping: read nothing more.
+    Shutdown
+}
+
+/// Brings one connection up to date after an event or a state change: read if asked and allowed,
+/// write what can be written, then close it or adjust what is watched.
+fn drive<H: Handler>(
+    mut conns: std.SlotMap<Conn>,
+    mut poll: std.sys.Poller,
+    mut handler: H,
+    token: u64,
+    cause: Cause,
+) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(key) = std.SlotMap.Key.from_raw<Conn>(token) else { return }
+    let dead = try {
+        conns.update(key) { c =>
+            if cause == .Shutdown {
+                c.done_reading = true
+            }
+            if cause == .Input && wants(c.output.len(), c.done_reading).read {
+                c.fill(mut handler)
+            }
+            if !c.dead {
+                c.flush()
+            }
+            let next = wants(c.output.len(), c.done_reading)
+            if !next.read && !next.write {
+                c.dead = true
+            }
+            if !c.dead && next != c.watched {
+                let raw = c.fd.borrow().raw_fd()
+                let to = std.sys.Token { raw: token }
+                try {
+                    std.sys.Poll.modify(mut poll, raw, to, interest_of(next))?
+                    c.watched = next
+                } catch {
+                    std.sys.IoError { .. } => {
+                        c.dead = true
+                    },
+                }
+            }
+        }?
+        if conns.get_view(key) is .Some(c) { c.dead } else { false }
+    } catch {
+        NotFound {} => false,
+    }
+    if dead {
+        hang_up(mut conns, mut poll, key)
+    }
+}
+
+fn hang_up(
+    mut conns: std.SlotMap<Conn>,
+    mut poll: std.sys.Poller,
+    key: std.SlotMap.Key<Conn>,
+) needs { std.sys.Net, std.sys.Poll } {
+    let held = conns.remove(key)
+    if move held is .Some(c) {
+        let Conn { fd, .. } = move c
+        std.sys.Poll.deregister(mut poll, fd.borrow().raw_fd()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Accepts until the backlog is empty. `false` means accepting failed in a way that will repeat,
+/// such as running out of descriptors.
+fn accept_all(
+    mut conns: std.SlotMap<Conn>,
+    mut poll: std.sys.Poller,
+    listener: std.os.Fd,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            err => {
+                if err.kind == .WouldBlock {
+                    return true
+                }
+                // A client that gave up while queued says nothing about the next one.
+                if !is_aborted(err) {
+                    return false
+                }
+                .None
+            },
+        }
+        if move next is .Some(fd) {
+            let raw = fd.borrow().raw_fd()
+            let key = conns.insert(Conn.new(move fd))
+            let to = std.sys.Token { raw: key.raw() }
+            try {
+                std.sys.Poll.register(mut poll, raw, to, std.sys.Interest.of(.Readable))?
+            } catch {
+                std.sys.IoError { .. } => {
+                    hang_up(mut conns, mut poll, key)
+                },
+            }
+        }
+    }
+}
+
+fn is_aborted(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other(code) => code == std.os.EINTR || code == std.os.ECONNABORTED,
+        _ => false,
+    }
+}
+
+/// Waits for events. An interrupted wait is an empty batch, not a failure.
+fn wait_batch(
+    mut poll: std.sys.Poller,
+    mut ready: Vec<std.sys.PollEvent>,
+    timeout_ns: Option<u64>,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    try {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, timeout_ns)?
+    } catch {
+        err => {
+            if !is_transient(err) {
+                fail err
+            }
+            ready.clear()
+        },
+    }
+}
+
+/// Serves until a termination signal arrives.
+fn run<H: Handler>(
+    mut conns: std.SlotMap<Conn>,
+    mut poll: std.sys.Poller,
+    listener: std.os.Fd,
+    signals: std.sys.SignalWatcher,
+    mut handler: H,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let listener_raw = listener.borrow().raw_fd()
+    let paused: Option<std.time.Timer> = .None
+    loop {
+        let timeout: Option<u64> = if paused is .Some(_) { .Some(ACCEPT_RETRY_MS * NS_PER_MS) } else { .None }
+        wait_batch(mut poll, mut ready, timeout)?
+        for i in 0..ready.len() {
+            let ev = ready[i]
+            if ev.token.raw == SIGNAL_TOKEN {
+                if std.sys.Signals.try_recv(signals)? is .Some(_) {
+                    return
+                }
+            } else if ev.token.raw == LISTENER_TOKEN {
+                if !accept_all(mut conns, mut poll, listener) {
+                    std.sys.Poll.deregister(mut poll, listener_raw)?
+                    paused = .Some(std.time.Timer.start())
+                }
+            } else {
+                // A hangup also covers a mere half-close, so it is not a reason to drop the
+                // connection: the read and the write find out what really happened.
+                let cause: Cause = if ev.readable || ev.hangup || ev.error { .Input } else { .Room }
+                drive(mut conns, mut poll, mut handler, ev.token.raw, cause)
+            }
+        }
+        if paused is .Some(since) {
+            if since.elapsed_ms() >= ACCEPT_RETRY_MS {
+                watch_listener(mut poll, listener_raw)?
+                paused = .None
+            }
+        }
+    }
+}
+
+/// Stops reading everywhere and gives pending output a bounded time to leave.
+fn drain<H: Handler>(
+    mut conns: std.SlotMap<Conn>,
+    mut poll: std.sys.Poller,
+    mut handler: H,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let tokens: Vec<u64> = []
+    for key in conns.keys_view() {
+        tokens.push(key.raw())
+    }
+    for token in tokens {
+        drive(mut conns, mut poll, mut handler, token, .Shutdown)
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let since = std.time.Timer.start()
+    while conns.len() > 0 && since.elapsed_ms() < DRAIN_MS {
+        wait_batch(mut poll, mut ready, .Some((DRAIN_MS - since.elapsed_ms()) * NS_PER_MS))?
+        for i in 0..ready.len() {
+            drive(mut conns, mut poll, mut handler, ready[i].token.raw, .Shutdown)
+        }
+    }
+}
+
+/// Runs `handler` over every connection until `SIGINT` or `SIGTERM`, then shuts down.
+pub fn serve<H: Handler>(
+    move listener: Listener,
+    mut handler: H,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    let Listener { fd, poll, signals, .. } = move listener
+    let queue = poll
+    let conns: std.SlotMap<Conn> = std.SlotMap.new()
+    let served: Option<std.sys.IoError> = try {
+        run(mut conns, mut queue, fd, signals, mut handler)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    std.sys.Poll.deregister(mut queue, fd.borrow().raw_fd()) ?? ()
+    std.sys.Net.close_quiet(move fd)
+    // The signal descriptor stays readable if a second signal arrives; stop watching it.
+    if std.sys.Signals.poll_fd(signals) is .Some(sfd) {
+        std.sys.Poll.deregister(mut queue, sfd.raw_fd()) ?? ()
+    }
+    let drained: Option<std.sys.IoError> = try {
+        drain(mut conns, mut queue, mut handler)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    // Whoever has not taken its output by now loses it. Closing also ends the registration.
+    Vec.drain_with<Conn>(std.SlotMap.into_values(move conns), |move c: Conn| {
+        let Conn { fd, .. } = move c
+        std.sys.Net.close_quiet(move fd)
+    })
+    std.sys.Poll.close(mut queue) ?? ()
+    // Closed last: until then a repeated signal stays blocked instead of killing the drain.
+    std.sys.Signals.close(move signals) ?? ()
+    if served is .Some(err) {
+        fail err
+    }
+    if drained is .Some(err) {
+        fail err
+    }
+}
