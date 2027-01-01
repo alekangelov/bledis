@@ -1,0 +1,48 @@
+/// A min-heap of deadlines with lazy deletion. Nothing is taken out when a key is removed or its
+/// deadline changes: an item counts only while some entry still has that hash and deadline.
+namespace bledis.store
+
+@derive(Copy, Eq, Ord)
+pub struct Deadline {
+    pub at: i64,
+    pub hash: u64,
+}
+
+/// Slack that keeps a nearly empty heap from being rebuilt over and over.
+const STALE_SLACK: u64 = 64
+
+/// Entries with exactly this hash and deadline.
+fn matching(t: Table, d: Deadline) -> u64 {
+    let seg = t.segment_of(d.hash)
+    let n: u64 = 0
+    for e in t.segs[seg].buckets[bucket_of(d.hash, t.segs[seg].depth)] {
+        if e.expires && e.hash == d.hash && e.deadline == d.at {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Rebuilds the heap when stale items outnumber the `live` ones. This takes time proportional to
+/// the heap, once per that many changes of deadlines.
+pub fn compact(mut heap: std.BinaryHeap<std.Reverse<Deadline>>, t: Table, live: u64) {
+    if heap.len() <= live * 2 + STALE_SLACK {
+        return
+    }
+    let old = std.mem.replace(mut heap, std.BinaryHeap.new())
+    let items = old.into_sorted_vec()
+    let kept: Vec<std.Reverse<Deadline>> = Vec.with_capacity(live)
+    let i: u64 = 0
+    while i < items.len() {
+        let d = items[i].value
+        let end = i + 1
+        while end < items.len() && items[end].value == d {
+            end += 1
+        }
+        for _k in 0..std.num.min(end - i, matching(t, d)) {
+            kept.push(std.Reverse.new(d))
+        }
+        i = end
+    }
+    heap = std.BinaryHeap.from_vec(kept)
+}

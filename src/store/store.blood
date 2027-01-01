@@ -1,0 +1,484 @@
+/// The key store. One thread owns it. It never reads a clock: callers pass `now_ms`. A key whose
+/// deadline is at or before `now_ms` is absent to every operation. Operations that take the store
+/// as `mut` also delete such a key when they come across it.
+namespace bledis.store
+
+/// A segment's cost in the byte estimate: one vector header per bucket, and its own fields.
+const SEGMENT_BYTES: u64 = 1584
+const HEAP_ITEM_BYTES: u64 = 16
+
+/// `expire_due` looks at no more than this many heap items per key it may remove, plus a few, so
+/// that a run of stale items cannot stall the caller.
+const POPS_PER_REMOVAL: u64 = 4
+/// Up to this many keys a random pick walks to a position, which is exactly uniform.
+const WALK_LIMIT: u64 = 1024
+/// Slots per bucket that a random pick draws from.
+const PICK_SLOTS: u64 = 16
+const PICK_TRIES: u64 = 4096
+/// Expired keys `random_key` will delete before giving up.
+const PICK_EXPIRED: u64 = 128
+
+@derive(Copy)
+pub struct Options {
+    /// Secret in a server, fixed in a test.
+    pub seed: [u8; 16],
+    /// A segment holding more entries than this splits.
+    pub split_at: u64 = 256,
+    pub max_depth: u64 = 32,
+    /// Tests clear bits here to force equal hashes.
+    pub hash_mask: u64 = 18446744073709551615,
+}
+
+/// What `set` does to the expiry.
+@derive(Copy, Eq)
+pub enum Expiry {
+    /// An existing key keeps its deadline; a new one has none.
+    Keep
+    Never
+    At(i64)
+}
+
+@derive(Copy, Eq)
+pub enum Ttl {
+    Missing
+    Persistent
+    At(i64)
+}
+
+pub struct Store {
+    priv sip: std.crypto.SipKey,
+    priv hash_mask: u64,
+    priv table: Table,
+    priv heap: std.BinaryHeap<std.Reverse<Deadline>>,
+    priv expiring: u64,
+    /// Key and value bytes.
+    priv payload: u64,
+    priv rng: u64,
+    priv split_at: u64,
+    priv max_depth: u64,
+}
+
+/// The remains of a cleared store. Dropping it frees everything at once; `step` spreads that out.
+pub struct Discarded {
+    priv segs: Vec<Segment>,
+}
+
+/// Frees up to `segments` segments, and returns `true` once nothing is left.
+pub fn Discarded.step(mut d: Discarded, segments: u64) -> bool {
+    d.segs.truncate(d.segs.len() - std.num.min(segments, d.segs.len()))
+    d.segs.is_empty()
+}
+
+@inline
+priv fn expired(e: Entry, now_ms: i64) -> bool {
+    e.expires && now_ms >= e.deadline
+}
+
+priv fn seconds(now_ms: i64) -> u32 {
+    std.num.min(std.num.max(now_ms, 0) / 1000, 4294967295).to_u64().to_u32()
+}
+
+pub fn Store.new(options: Options) -> Store {
+    let sip = std.crypto.SipKey.from_bytes(options.seed)
+    Store {
+        sip: sip,
+        hash_mask: options.hash_mask,
+        table: Table.new(options.split_at, options.max_depth),
+        heap: std.BinaryHeap.new(),
+        expiring: 0,
+        payload: 0,
+        rng: sip.hash13_le(1, 8),
+        split_at: options.split_at,
+        max_depth: options.max_depth,
+    }
+}
+
+priv fn Store.hash(s: Store, key: [u8]) -> u64 {
+    s.sip.hash13(key) & s.hash_mask
+}
+
+/// Keys held, including expired ones not yet removed.
+pub fn Store.len(s: Store) -> u64 {
+    s.table.len
+}
+
+pub fn Store.expiring_len(s: Store) -> u64 {
+    s.expiring
+}
+
+/// An estimate of the memory held for keys, values and the table. It counts lengths rather than
+/// capacities and ignores the allocator.
+pub fn Store.used_bytes(s: Store) -> u64 {
+    s.payload + s.table.len * std.mem.size_of<Entry>() + s.table.segs.len() * SEGMENT_BYTES
+        + s.table.dir.len() * 4 + s.heap.len() * HEAP_ITEM_BYTES
+}
+
+// Lookup
+
+priv fn Store.find(s: Store, key: [u8], now_ms: i64) -> Option<Pos> {
+    let .Some(p) = s.table.find(s.hash(key), key) else { return .None }
+    if expired(s.table.segs[p.seg].buckets[p.bucket][p.slot], now_ms) {
+        .None
+    } else {
+        .Some(p)
+    }
+}
+
+/// `find` for the operations that change the store: an expired key is deleted on the way.
+priv fn Store.find_live(mut s: Store, key: [u8], now_ms: i64) -> Option<Pos> {
+    let .Some(p) = s.table.find(s.hash(key), key) else { return .None }
+    if expired(s.table.segs[p.seg].buckets[p.bucket][p.slot], now_ms) {
+        s.discard(p)
+        return .None
+    }
+    .Some(p)
+}
+
+pub fn Store.get(s: Store, key: [u8], now_ms: i64) -> Option<view Value> {
+    let .Some(p) = s.find(key, now_ms) else { return .None }
+    .Some(s.table.segs[p.seg].buckets[p.bucket][p.slot].value)
+}
+
+pub fn Store.contains(s: Store, key: [u8], now_ms: i64) -> bool {
+    s.find(key, now_ms).is_some()
+}
+
+pub fn Store.ttl(s: Store, key: [u8], now_ms: i64) -> Ttl {
+    let .Some(p) = s.find(key, now_ms) else { return .Missing }
+    if !s.table.segs[p.seg].buckets[p.bucket][p.slot].expires {
+        return .Persistent
+    }
+    .At(s.table.segs[p.seg].buckets[p.bucket][p.slot].deadline)
+}
+
+// Changes
+
+/// Removes the entry at `p` and takes it out of the totals.
+priv fn Store.detach(mut s: Store, p: Pos) -> Option<Entry> {
+    let .Some(e) = s.table.remove(p) else { return .None }
+    s.payload -= e.key.len() + e.value.heap_len()
+    if e.expires {
+        s.expiring -= 1
+    }
+    .Some(e)
+}
+
+priv fn Store.discard(mut s: Store, p: Pos) {
+    let _ = s.detach(p)
+    compact(mut s.heap, s.table, s.expiring)
+}
+
+/// Adds an entry whose key is absent.
+priv fn Store.attach(mut s: Store, move e: Entry) {
+    s.payload += e.key.len() + e.value.heap_len()
+    let due = Deadline { at: e.deadline, hash: e.hash }
+    let expires = e.expires
+    s.table.insert(e)
+    if expires {
+        s.expiring += 1
+        s.heap.push(std.Reverse.new(due))
+        compact(mut s.heap, s.table, s.expiring)
+    }
+}
+
+/// Changes the deadline of the entry at `p`.
+priv fn Store.expire_entry(mut s: Store, p: Pos, deadline: Option<i64>) {
+    let seg = p.seg
+    let bucket = p.bucket
+    let slot = p.slot
+    let had = s.table.segs[seg].buckets[bucket][slot].expires
+    if deadline is .Some(at) {
+        if had && s.table.segs[seg].buckets[bucket][slot].deadline == at {
+            return
+        }
+        let h = s.table.segs[seg].buckets[bucket][slot].hash
+        s.table.segs[seg].buckets[bucket][slot].deadline = at
+        s.table.segs[seg].buckets[bucket][slot].expires = true
+        if !had {
+            s.expiring += 1
+        }
+        s.heap.push(std.Reverse.new(Deadline { at: at, hash: h }))
+    } else if had {
+        s.table.segs[seg].buckets[bucket][slot].expires = false
+        s.expiring -= 1
+    }
+    compact(mut s.heap, s.table, s.expiring)
+}
+
+/// Stores `value` under `key`, and returns whether the key existed. A deadline that has already
+/// passed is stored like any other: the key reads as absent and `expire_due` reports it.
+pub fn Store.set(mut s: Store, key: [u8], move value: Value, expiry: Expiry, now_ms: i64) -> bool {
+    if s.find_live(key, now_ms) is .Some(p) {
+        s.payload -= s.table.segs[p.seg].buckets[p.bucket][p.slot].value.heap_len()
+        s.payload += value.heap_len()
+        s.table.segs[p.seg].buckets[p.bucket][p.slot].value = value
+        match expiry {
+            .Keep => {},
+            .Never => s.expire_entry(p, .None),
+            .At(at) => s.expire_entry(p, .Some(at)),
+        }
+        return true
+    }
+    let deadline: i64 = if expiry is .At(at) { at } else { 0 }
+    let expires = expiry is .At(_)
+    s.attach(Entry {
+        hash: s.hash(key),
+        deadline: deadline,
+        expires: expires,
+        accessed: seconds(now_ms),
+        key: key.to_vec(),
+        value: value,
+    })
+    false
+}
+
+pub fn Store.remove(mut s: Store, key: [u8], now_ms: i64) -> bool {
+    let .Some(p) = s.find_live(key, now_ms) else { return false }
+    s.discard(p)
+    true
+}
+
+/// Sets the deadline, or clears it with `.None`. Returns `false` if there is no such key.
+pub fn Store.set_expiry(mut s: Store, key: [u8], deadline: Option<i64>, now_ms: i64) -> bool {
+    let .Some(p) = s.find_live(key, now_ms) else { return false }
+    s.expire_entry(p, deadline)
+    true
+}
+
+/// Runs `change` on the value where it is, and returns `false` if there is no such key.
+pub fn Store.update(mut s: Store, key: [u8], now_ms: i64, change: (mut Value) -> ()) -> bool {
+    let .Some(p) = s.find_live(key, now_ms) else { return false }
+    let seg = p.seg
+    let bucket = p.bucket
+    let slot = p.slot
+    let before = s.table.segs[seg].buckets[bucket][slot].value.heap_len()
+    change(mut s.table.segs[seg].buckets[bucket][slot].value)
+    s.payload = s.payload - before + s.table.segs[seg].buckets[bucket][slot].value.heap_len()
+    true
+}
+
+/// Moves the value, deadline and access time of `from` to `to`, replacing `to`. Returns `false`
+/// if `from` does not exist.
+pub fn Store.rename(mut s: Store, from: [u8], to: [u8], now_ms: i64) -> bool {
+    if from == to {
+        return s.find_live(from, now_ms).is_some()
+    }
+    let .Some(source) = s.find_live(from, now_ms) else { return false }
+    let .Some(e) = s.detach(source) else { return false }
+    // Removing can move other entries, so `to` is looked up only now.
+    if s.table.find(s.hash(to), to) is .Some(target) {
+        let _ = s.detach(target)
+    }
+    let Entry { deadline, expires, accessed, value, .. } = move e
+    s.attach(Entry {
+        hash: s.hash(to),
+        deadline: deadline,
+        expires: expires,
+        accessed: accessed,
+        key: to.to_vec(),
+        value: value,
+    })
+    compact(mut s.heap, s.table, s.expiring)
+    true
+}
+
+/// Records an access, for `idle_seconds`.
+pub fn Store.touch(mut s: Store, key: [u8], now_ms: i64) -> bool {
+    let .Some(p) = s.find_live(key, now_ms) else { return false }
+    let seg = p.seg
+    let bucket = p.bucket
+    let slot = p.slot
+    s.table.segs[seg].buckets[bucket][slot].accessed = seconds(now_ms)
+    true
+}
+
+/// Whole seconds since the key was created or last touched.
+pub fn Store.idle_seconds(s: Store, key: [u8], now_ms: i64) -> Option<u64> {
+    let .Some(p) = s.find(key, now_ms) else { return .None }
+    let then = s.table.segs[p.seg].buckets[p.bucket][p.slot].accessed.to_u64()
+    let now = seconds(now_ms).to_u64()
+    .Some(if now > then { now - then } else { 0 })
+}
+
+/// Empties the store without freeing anything yet. The work left here is one new segment; the
+/// deadline heap, a single buffer, is freed at once.
+pub fn Store.clear(mut s: Store) -> Discarded {
+    let old = std.mem.replace(mut s.table, Table.new(s.split_at, s.max_depth))
+    s.heap.clear()
+    s.expiring = 0
+    s.payload = 0
+    let Table { segs, .. } = move old
+    Discarded { segs: segs }
+}
+
+// Active expiry
+
+/// The earliest deadline in the heap, for a poll timeout. It may belong to a stale item, so it
+/// can be early but never late.
+pub fn Store.next_deadline(s: Store) -> Option<i64> {
+    let .Some(top) = s.heap.peek_view() else { return .None }
+    .Some(top.value.at)
+}
+
+/// Removes at most `budget` keys that are due, passing each to `removed`, and returns how many.
+pub fn Store.expire_due(mut s: Store, now_ms: i64, budget: u64, removed: ([u8]) -> ()) -> u64 {
+    let done: u64 = 0
+    let pops: u64 = 0
+    let limit = std.num.min(budget, 1000000000) * POPS_PER_REMOVAL + POPS_PER_REMOVAL
+    while done < budget && pops < limit {
+        let .Some(due) = s.next_deadline() else { break }
+        if due > now_ms {
+            break
+        }
+        let .Some(item) = s.heap.pop() else { break }
+        pops += 1
+        if s.due_entry(item.value) is .Some(p) {
+            if s.detach(p) is .Some(e) {
+                removed(e.key.view_of())
+                done += 1
+            }
+        }
+    }
+    compact(mut s.heap, s.table, s.expiring)
+    done
+}
+
+priv fn Store.due_entry(s: Store, d: Deadline) -> Option<Pos> {
+    let seg = s.table.segment_of(d.hash)
+    let bucket = bucket_of(d.hash, s.table.segs[seg].depth)
+    let slot: u64 = 0
+    for e in s.table.segs[seg].buckets[bucket] {
+        if e.expires && e.hash == d.hash && e.deadline == d.at {
+            return .Some(Pos { seg: seg, bucket: bucket, slot: slot })
+        }
+        slot += 1
+    }
+    .None
+}
+
+// Iteration
+
+/// Visits whole buckets in hash order from `cursor` until at least `count` entries have been
+/// looked at, or ten times as many buckets. Returns the cursor to continue from, and 0 once the
+/// table is done. A cursor is the top 48 bits of the next bucket's lowest hash, so it is exact as
+/// a double. A key present from the first call to the last is visited at least once. Any cursor
+/// is accepted; one too large to be a position is treated as finished.
+@overflow(wrap)
+pub fn Store.scan(
+    s: Store,
+    cursor: u64,
+    count: u64,
+    now_ms: i64,
+    visit: ([u8], Value, Ttl) -> (),
+) -> u64 {
+    if cursor >> 48 != 0 || s.table.len == 0 {
+        return 0
+    }
+    let wanted = std.num.min(std.num.max(count, 1), 1 << 40)
+    let h = cursor << 16
+    let seen: u64 = 0
+    let buckets: u64 = 0
+    while seen < wanted && buckets < wanted * 10 {
+        let seg = s.table.segment_of(h)
+        let depth = s.table.segs[seg].depth
+        for e in s.table.segs[seg].buckets[bucket_of(h, depth)] {
+            seen += 1
+            if !expired(e, now_ms) {
+                let ttl: Ttl = if e.expires { .At(e.deadline) } else { .Persistent }
+                visit(e.key.view_of(), e.value, ttl)
+            }
+        }
+        buckets += 1
+        let shift = 64 - depth - BUCKET_BITS
+        h = ((h >> shift) + 1) << shift
+        if h == 0 {
+            return 0
+        }
+    }
+    h >> 16
+}
+
+/// Every live key, bucket by bucket in hash order. Keys that share a bucket come in no
+/// particular order.
+pub fn Store.for_each(s: Store, now_ms: i64, visit: ([u8], Value, Ttl) -> ()) {
+    loop (cursor: u64 = 0) {
+        let next = s.scan(cursor, 4096, now_ms) { k, v, t => visit(k, v, t) }
+        if next == 0 {
+            break
+        }
+        continue(next)
+    }
+}
+
+// Random choice
+
+/// splitmix64.
+@overflow(wrap)
+priv fn Store.random(mut s: Store) -> u64 {
+    s.rng = s.rng + 0x9e37_79b9_7f4a_7c15
+    let z = s.rng
+    z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// The `n`th entry in segment-list order.
+priv fn Store.nth(s: Store, n: u64) -> Option<Pos> {
+    let left = n
+    let seg: u64 = 0
+    for g in s.table.segs {
+        if left < g.count {
+            let bucket: u64 = 0
+            for b in g.buckets {
+                if left < b.len() {
+                    return .Some(Pos { seg: seg, bucket: bucket, slot: left })
+                }
+                left -= b.len()
+                bucket += 1
+            }
+        } else {
+            left -= g.count
+        }
+        seg += 1
+    }
+    .None
+}
+
+/// Every entry is equally likely when there are at most `WALK_LIMIT` of them, or when no bucket
+/// holds more than `PICK_SLOTS`. Entries in longer buckets are picked less often.
+priv fn Store.pick(mut s: Store) -> Option<Pos> {
+    let len = s.table.len
+    if len == 0 {
+        return .None
+    }
+    if len <= WALK_LIMIT {
+        return s.nth(s.random() % len)
+    }
+    for _try in 0..PICK_TRIES {
+        let r = s.random()
+        let seg = (r >> 16) % s.table.segs.len()
+        let bucket = (r >> 4) % BUCKETS
+        let slot = r % PICK_SLOTS
+        let n = s.table.segs[seg].buckets[bucket].len()
+        if n > PICK_SLOTS {
+            return .Some(Pos { seg: seg, bucket: bucket, slot: s.random() % n })
+        }
+        if slot < n {
+            return .Some(Pos { seg: seg, bucket: bucket, slot: slot })
+        }
+    }
+    s.nth(s.random() % len)
+}
+
+/// A live key chosen at random. Expired keys it lands on are deleted; after `PICK_EXPIRED` of
+/// them it gives up, so `.None` from a non-empty store means it is nearly all expired.
+pub fn Store.random_key(mut s: Store, now_ms: i64) -> Option<Vec<u8>> {
+    for _attempt in 0..PICK_EXPIRED {
+        let .Some(p) = s.pick() else { return .None }
+        if !expired(s.table.segs[p.seg].buckets[p.bucket][p.slot], now_ms) {
+            return .Some(s.table.segs[p.seg].buckets[p.bucket][p.slot].key.clone())
+        }
+        s.discard(p)
+    }
+    .None
+}

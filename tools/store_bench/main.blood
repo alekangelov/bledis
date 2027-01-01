@@ -1,0 +1,193 @@
+/// Times the key store, or `std.SecureMap` as a baseline, on 1 million 16-byte keys with
+/// 32-byte values. Each run measures one of the two in its own process, so that resident memory
+/// belongs to it alone. Arguments: `store` or `secure`, then `bulk` or `latency`.
+namespace storebench
+
+const N: u64 = 1000000
+/// Coprime with `N`, so stepping by it visits every key in a scattered order.
+const STRIDE: u64 = 739391
+
+/// Writes key `i` as 16 bytes: four letters and twelve digits.
+fn write_key(mut key: Vec<u8>, i: u64) {
+    let rest = i
+    for d in 0..12 {
+        key[15 - d] = '0' + (rest % 10).to_u8()
+        rest /= 10
+    }
+}
+
+fn new_key() -> Vec<u8> {
+    std.bytes.of_str("key:000000000000")
+}
+
+fn resident_kib() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let status = std.sys.Fs.read_text("/proc/self/status")?
+    for line in status.split("\n") {
+        if line.starts_with("VmRSS:") {
+            let words = line.split(" ")
+            return std.num.parse_u64(words[words.len() - 2])?
+        }
+    }
+    0
+}
+
+fn report(name: str, value: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$name $value\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+fn micros_since(start: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start) / 1000
+}
+
+fn string_value() -> bledis.store.Value {
+    let b = std.bytes.Bytes.with_capacity(32)
+    for _i in 0..32 {
+        b.push_byte('v')
+    }
+    .Str(b)
+}
+
+fn new_store() -> bledis.store.Store {
+    bledis.store.Store.new(bledis.store.Options { seed: [42; 16] })
+}
+
+fn store_bulk() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let key = new_key()
+    let before = resident_kib()?
+    let s = new_store()
+    let start = std.sys.Clock.now()
+    for i in 0..N {
+        write_key(mut key, i)
+        let _ = s.set(key.view_of(), string_value(), .Keep, 0)
+    }
+    report("insert_us", micros_since(start))?
+    report("rss_kib", resident_kib()? - before)?
+    let found: u64 = 0
+    start = std.sys.Clock.now()
+    for i in 0..N {
+        write_key(mut key, (i * STRIDE) % N)
+        if s.get(key.view_of(), 0) is .Some(v) {
+            found += v.heap_len()
+        }
+    }
+    report("hit_us", micros_since(start))?
+    assert found == N * 32
+    start = std.sys.Clock.now()
+    for i in 0..N {
+        write_key(mut key, N + (i * STRIDE) % N)
+        assert !s.contains(key.view_of(), 0)
+    }
+    report("miss_us", micros_since(start))?
+    let seen: u64 = 0
+    start = std.sys.Clock.now()
+    loop (cursor: u64 = 0) {
+        let next = s.scan(cursor, 100, 0) { _k, _v, _t => seen += 1 }
+        if next == 0 {
+            break
+        }
+        continue(next)
+    }
+    report("scan_us", micros_since(start))?
+    assert seen == N
+    start = std.sys.Clock.now()
+    for i in 0..N {
+        write_key(mut key, (i * STRIDE) % N)
+        assert s.remove(key.view_of(), 0)
+    }
+    report("delete_us", micros_since(start))?
+}
+
+fn store_latency() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let key = new_key()
+    let s = new_store()
+    let slowest: u64 = 0
+    for i in 0..N {
+        write_key(mut key, i)
+        let value = string_value()
+        let start = std.sys.Clock.now()
+        let _ = s.set(key.view_of(), value, .Keep, 0)
+        slowest = std.num.max(slowest, std.sys.Clock.now() - start)
+    }
+    report("slowest_insert_ns", slowest)?
+}
+
+fn secure_value() -> Vec<u8> {
+    Vec.filled(32, 'v')
+}
+
+fn secure_bulk() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let key = new_key()
+    let before = resident_kib()?
+    let m: std.SecureMap<Vec<u8>, Vec<u8>> = std.SecureMap.new()?
+    let start = std.sys.Clock.now()
+    for i in 0..N {
+        write_key(mut key, i)
+        m.insert(key.clone(), secure_value())
+    }
+    report("insert_us", micros_since(start))?
+    report("rss_kib", resident_kib()? - before)?
+    let found: u64 = 0
+    start = std.sys.Clock.now()
+    for i in 0..N {
+        write_key(mut key, (i * STRIDE) % N)
+        if m.get_view(key) is .Some(v) {
+            found += v.len()
+        }
+    }
+    report("hit_us", micros_since(start))?
+    assert found == N * 32
+    start = std.sys.Clock.now()
+    for i in 0..N {
+        write_key(mut key, N + (i * STRIDE) % N)
+        assert !m.contains(key)
+    }
+    report("miss_us", micros_since(start))?
+    // The map has no cursor, so this is one uninterrupted walk.
+    let seen: u64 = 0
+    start = std.sys.Clock.now()
+    m.for_each(|_k, v| { seen += v.len() })
+    report("scan_us", micros_since(start))?
+    assert seen == N * 32
+    start = std.sys.Clock.now()
+    for i in 0..N {
+        write_key(mut key, (i * STRIDE) % N)
+        assert m.remove(key).is_some()
+    }
+    report("delete_us", micros_since(start))?
+}
+
+fn secure_latency() needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let key = new_key()
+    let m: std.SecureMap<Vec<u8>, Vec<u8>> = std.SecureMap.new()?
+    let slowest: u64 = 0
+    for i in 0..N {
+        write_key(mut key, i)
+        let owned = key.clone()
+        let value = secure_value()
+        let start = std.sys.Clock.now()
+        m.insert(owned, value)
+        slowest = std.num.max(slowest, std.sys.Clock.now() - start)
+    }
+    report("slowest_insert_ns", slowest)?
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        assert args.len() == 2
+        if args[0] == "store" {
+            if args[1] == "bulk" {
+                store_bulk()?
+            } else {
+                store_latency()?
+            }
+        } else if args[1] == "bulk" {
+            secure_bulk()?
+        } else {
+            secure_latency()?
+        }
+    }
+}
