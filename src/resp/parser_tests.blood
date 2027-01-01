@@ -1,0 +1,273 @@
+/// Expected error texts and skip rules were recorded from Redis 8.12.2.
+namespace bledis.resp
+
+/// `wire` parsed in one piece, in `replay`'s record format.
+priv fn outcome_with(wire: str, limits: Limits) -> str {
+    let none: Vec<u64> = []
+    let record = std.bytes.Bytes.new()
+    let in_range = replay(std.bytes.of_str(wire), limits, none, mut record)
+    assert in_range
+    record.to_str() ?? "not utf-8"
+}
+
+priv fn outcome(wire: str) -> str {
+    outcome_with(wire, Limits.standard())
+}
+
+priv fn protocol_error(detail: str) -> str {
+    "!-ERR Protocol error: $detail\r\n"
+}
+
+priv fn repeated(byte: u8, count: u64) -> str {
+    let s = ""
+    let text = std.bytes.Bytes.new()
+    for _i in 0..count {
+        text.push_byte(byte)
+    }
+    s.push(text.to_str() ?? "")
+    s
+}
+
+test "multibulk and inline requests" {
+    assert outcome("*1\r\n$$4\r\nPING\r\n") == "*1 4:PING\n"
+    assert outcome("*2\r\n$$4\r\nECHO\r\n$$0\r\n\r\n") == "*2 4:ECHO0:\n"
+    assert outcome("*2\r\n$$4\r\nECHO\r\n$$4\r\na\r\nb\r\n") == "*2 4:ECHO4:a\r\nb\n"
+    assert outcome("PING\r\n") == "*1 4:PING\n"
+    assert outcome("PING\n") == "*1 4:PING\n"
+    assert outcome("  SET  a\tb \r\n") == "*3 3:SET1:a1:b\n"
+    assert outcome("*1\r\n$$1\r\na\r\nb\r\n*1\r\n$$1\r\nc\r\n") == "*1 1:a\n*1 1:b\n*1 1:c\n"
+}
+
+test "incomplete requests need more data" {
+    assert outcome("") == ""
+    assert outcome("*") == ""
+    assert outcome("*1\r") == ""
+    assert outcome("*1\r\n$$4\r\nPIN") == ""
+    assert outcome("*1\r\n$$4\r\nPING\r") == ""
+    assert outcome("PING") == ""
+}
+
+test "empty requests are skipped" {
+    assert outcome("*0\r\nPING\n") == "*1 4:PING\n"
+    assert outcome("*-1\r\nPING\n") == "*1 4:PING\n"
+    assert outcome("*-100\r\nPING\n") == "*1 4:PING\n"
+    assert outcome("*-9223372036854775808\r\nPING\n") == "*1 4:PING\n"
+    assert outcome("\r\n\n   \r\nPING\n") == "*1 4:PING\n"
+    // A quoted empty word is an argument.
+    assert outcome("\"\"\r\n") == "*1 0:\n"
+}
+
+test "line endings are skipped without being checked" {
+    assert outcome("*1\r\r$$4\rxPINGxx") == "*1 4:PING\n"
+    assert outcome("*1\r\n$$4\r\nPING\n\n") == "*1 4:PING\n"
+    assert outcome("PING\r\r\n") == "*1 4:PING\n"
+}
+
+test "bad multibulk lengths" {
+    let bad = protocol_error("invalid multibulk length")
+    assert outcome("*01\r\n") == bad
+    assert outcome("*+1\r\n") == bad
+    assert outcome("*-0\r\n") == bad
+    assert outcome("* 1\r\n") == bad
+    assert outcome("*1 \r\n") == bad
+    assert outcome("*\r\n") == bad
+    assert outcome("*x\r\n") == bad
+    assert outcome("*-\r\n") == bad
+    assert outcome("*1\n$$4\r\n") == bad
+    assert outcome("*1048577\r\n") == bad
+    assert outcome("*9223372036854775807\r\n") == bad
+    assert outcome("*9223372036854775808\r\n") == bad
+    assert outcome("*-9223372036854775809\r\n") == bad
+    assert outcome("*99999999999999999999999\r\n") == bad
+    assert outcome("*1048576\r\n") == ""
+}
+
+test "bad bulk headers" {
+    let bad = protocol_error("invalid bulk length")
+    assert outcome("*1\r\n$$-1\r\n") == bad
+    assert outcome("*1\r\n$$-0\r\n") == bad
+    assert outcome("*1\r\n$$01\r\n") == bad
+    assert outcome("*1\r\n$$+4\r\n") == bad
+    assert outcome("*1\r\n$$ 4\r\n") == bad
+    assert outcome("*1\r\n$$x\r\n") == bad
+    assert outcome("*1\r\n$$\r\n") == bad
+    assert outcome("*1\r\n$$4\0\r\n") == bad
+    assert outcome("*1\r\n$$536870913\r\n") == bad
+    assert outcome("*1\r\n$$536870912\r\n") == ""
+    assert outcome("*1\r\n+4\r\n") == protocol_error("expected '$', got '+'")
+    assert outcome("*1\r\n\r\n") == protocol_error("expected '$', got ' '")
+    assert outcome("*1\r\n\n\r\n") == protocol_error("expected '$', got ' '")
+    assert outcome("*1\r\n\0\r\n") == protocol_error("expected '$', got '\0'")
+    // The type byte is only looked at once the line is complete.
+    assert outcome("*1\r\nabc") == ""
+}
+
+test "inline quoting" {
+    assert outcome("E \"a\\x41\\n\\r\\t\\b\\a\\q\\\\z\"\n") == "*2 1:E10:aA\n\r\t\x08\x07q\\z\n"
+    assert outcome("E 'a\\'b\\nc'\n") == "*2 1:E6:a'b\\nc\n"
+    assert outcome("E \"\\x4\"\n") == "*2 1:E2:x4\n"
+    assert outcome("E \"\\xzz\"\n") == "*2 1:E3:xzz\n"
+    assert outcome("E a\"b c\"\n") == "*2 1:E4:ab c\n"
+    assert outcome("E a'b c'\n") == "*2 1:E4:ab c\n"
+    assert outcome("E\"C\" a\n") == "*2 2:EC1:a\n"
+    assert outcome("E a\\ b\n") == "*3 1:E2:a\\1:b\n"
+}
+
+test "inline whitespace" {
+    // Vertical tab and form feed are skipped before a word but do not end one.
+    assert outcome("\x0bPING\n") == "*1 4:PING\n"
+    assert outcome("E\x0ba\n") == "*1 3:E\x0ba\n"
+    assert outcome("E \x0c\n") == "*1 1:E\n"
+    assert outcome("E\ra\n") == "*2 1:E1:a\n"
+    // After a closing quote they count as the separator.
+    assert outcome("E \"a\"\x0bb\n") == "*3 1:E1:a1:b\n"
+    assert outcome("E \"a\"\rb\n") == "*3 1:E1:a1:b\n"
+}
+
+test "unbalanced quotes" {
+    let bad = protocol_error("unbalanced quotes in request")
+    assert outcome("E \"abc\n") == bad
+    assert outcome("E 'abc\n") == bad
+    assert outcome("E \"a\"b\n") == bad
+    assert outcome("E 'a'b\n") == bad
+    assert outcome("E a\"b\"c\n") == bad
+    assert outcome("E \"\n") == bad
+    assert outcome("E \"a\\\r\n") == bad
+}
+
+test "a NUL keeps an inline or multibulk line from completing" {
+    assert outcome("E a\0b\r\nPING\r\n") == ""
+    assert outcome("*1\0\r\nPING\r\n") == ""
+    let limits = Limits.standard()
+    limits.max_inline = 8
+    assert outcome_with("E a\0b\r\nPING\r\n", limits) == protocol_error("too big inline request")
+    assert outcome_with("*1\0\r\nPING\r\n", limits) == protocol_error("too big mbulk count string")
+}
+
+test "line length limits at their real size" {
+    assert outcome(repeated('a', 65536)) == ""
+    let line = repeated('a', 65536)
+    line.push("\r")
+    assert outcome(line) == ""
+    line.push("\n")
+    assert outcome(line).starts_with("*1 65536:aaa")
+    assert outcome(repeated('a', 65537)) == protocol_error("too big inline request")
+    let long = repeated('a', 65537)
+    long.push("\n")
+    assert outcome(long) == protocol_error("too big inline request")
+
+    let count = "*"
+    count.push(repeated('1', 65535))
+    assert outcome(count) == ""
+    count.push("1")
+    assert outcome(count) == protocol_error("too big mbulk count string")
+
+    let bulk_line = "*1\r\n$$"
+    bulk_line.push(repeated('1', 65535))
+    assert outcome(bulk_line) == ""
+    bulk_line.push("1")
+    assert outcome(bulk_line) == protocol_error("too big bulk count string")
+}
+
+test "configured limits" {
+    let limits = Limits { max_inline: 16, max_args: 2, max_bulk: 4, max_request: 20 }
+    assert outcome_with("*3\r\n", limits) == protocol_error("invalid multibulk length")
+    assert outcome_with("*1\r\n$$5\r\n", limits) == protocol_error("invalid bulk length")
+    // Exactly 20 bytes, then one more.
+    assert outcome_with("*2\r\n$$2\r\nab\r\n$$2\r\ncd\r\n", limits) == "*2 2:ab2:cd\n"
+    // The request is over its limit on the declared size, before the bytes arrive. It gets no reply.
+    assert outcome_with("*2\r\n$$2\r\nab\r\n$$3\r\n", limits) == "!"
+}
+
+test "a declared size reserves nothing" {
+    let p = Parser.new(Limits.standard())
+    let input = std.bytes.Bytes.new()
+    input.push_str("*1048576\r\n$$536870912\r\nabc")
+    let before = input.cap()
+    assert p.next(mut input) == .NeedMore
+    assert input.cap() == before
+    assert p.args.is_empty()
+}
+
+test "the error is kept" {
+    let p = Parser.new(Limits.standard())
+    let input = std.bytes.Bytes.new()
+    input.push_str("*x\r\nPING\r\n")
+    assert p.next(mut input) == .Failed { error: .InvalidMultibulkLength }
+    assert p.next(mut input) == .Failed { error: .InvalidMultibulkLength }
+}
+
+test "ranges point into the input and compact keeps a partial request" {
+    let p = Parser.new(Limits.standard())
+    let input = std.bytes.Bytes.new()
+    input.push_str("PING\r\n*2\r\n$$4\r\nECHO\r\n")
+    assert p.next(mut input) == .Command
+    assert p.args[0] == Arg { offset: 0, len: 4 }
+    assert p.next(mut input) == .NeedMore
+    p.compact(mut input)
+    assert input.len() == 14
+    input.push_str("$$2\r\nhi\r\n")
+    assert p.next(mut input) == .Command
+    assert p.args[0] == Arg { offset: 8, len: 4 }
+    assert p.args[1] == Arg { offset: 18, len: 2 }
+}
+
+test "every split of a request set gives the same commands" {
+    let requests = [
+        "*1\r\n$$4\r\nPING\r\n",
+        "*3\r\n$$3\r\nSET\r\n$$1\r\nk\r\n$$5\r\nva\r\nl\r\n",
+        "PING\r\n",
+        "SET \"a\\x41 b\" 'c\\'d'\r\n",
+        "*0\r\n*-1\r\n\r\n   \nGET k\n",
+        "*1\r\r$$1\rxaxx",
+        "*1\r\n$$4\r\nPING\r\nECHO hi\r\n*2\r\n$$4\r\nECHO\r\n$$0\r\n\r\n",
+        "*01\r\n",
+        "*1\r\n+4\r\nPING\r\n",
+        "GET \"x\r\n",
+        "E a\0b\r\n",
+        "*2\r\n$$1\r\na\r\n$$-1\r\n",
+    ]
+    let all = ""
+    for request in requests {
+        all.push(request)
+    }
+    let wires: Vec<str> = []
+    for request in requests {
+        wires.push(request.clone())
+    }
+    wires.push(all)
+    for w in 0..wires.len() {
+        let data = std.bytes.of_str(wires[w])
+        let none: Vec<u64> = []
+        let whole = std.bytes.Bytes.new()
+        assert replay(data, Limits.standard(), none, mut whole)
+        let bytewise: Vec<u64> = []
+        for i in 1..data.len() {
+            bytewise.push(i)
+        }
+        let other = std.bytes.Bytes.new()
+        assert replay(data, Limits.standard(), bytewise, mut other)
+        assert same_bytes(whole, other)
+        for at in 0..=data.len() {
+            other.clear()
+            assert replay(data, Limits.standard(), [at], mut other)
+            assert same_bytes(whole, other)
+        }
+    }
+}
+
+test "seeded fuzz with every split" {
+    for seed in 0..600 {
+        dbg(seed)
+        assert fuzz_case(seed, true)
+    }
+}
+
+// `dbg` output is shown only when a test fails, including by a trap, so the last seed printed
+// is the one to replay.
+test "seeded fuzz" {
+    for seed in 1000..6000 {
+        dbg(seed)
+        assert fuzz_case(seed, false)
+    }
+}

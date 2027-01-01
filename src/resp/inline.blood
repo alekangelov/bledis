@@ -1,0 +1,111 @@
+/// Word splitting and quoting for inline commands.
+namespace bledis.resp
+
+/// What C's `isspace` accepts. Arguments may be preceded by any of these.
+priv fn is_blank(b: u8) -> bool {
+    b == ' ' || (b >= 9 && b <= 13)
+}
+
+/// What ends an unquoted word. Vertical tab and form feed do not, as in Redis.
+priv fn ends_word(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn unescape(b: u8) -> u8 {
+    if b == 'n' {
+        10
+    } else if b == 'r' {
+        13
+    } else if b == 't' {
+        9
+    } else if b == 'b' {
+        8
+    } else if b == 'a' {
+        7
+    } else {
+        b
+    }
+}
+
+/// Splits `input[from..end]` into `args`, decoding quotes in place. The write position never
+/// passes the read position. Returns false for unbalanced quotes.
+fn split_inline(mut input: std.bytes.Bytes, from: u64, end: u64, mut args: Vec<Arg>) -> bool {
+    let read = from
+    let write = from
+    loop {
+        while read < end && is_blank(input.byte(read)) {
+            read += 1
+        }
+        if read >= end {
+            return true
+        }
+        let word = write
+        // 0 outside quotes, otherwise the quote character that is open.
+        let quote: u8 = 0
+        loop {
+            if read >= end {
+                if quote != 0 {
+                    return false
+                }
+                break
+            }
+            let b = input.byte(read)
+            if quote == 0 {
+                if ends_word(b) {
+                    break
+                }
+                read += 1
+                if b == '"' || b == '\'' {
+                    quote = b
+                    continue
+                }
+                input.set(write, b)
+                write += 1
+                continue
+            }
+            if b == quote {
+                // A closing quote has to end the word.
+                if read + 1 < end && !is_blank(input.byte(read + 1)) {
+                    return false
+                }
+                read += 1
+                break
+            }
+            let out = b
+            let used: u64 = 1
+            if b == '\\' && read + 1 < end {
+                let next = input.byte(read + 1)
+                if quote == '\'' {
+                    if next == '\'' {
+                        out = next
+                        used = 2
+                    }
+                } else if next == 'x' && read + 3 < end && hex_value(input.byte(read + 2)).is_some() && hex_value(input.byte(read + 3)).is_some() {
+                    let high = hex_value(input.byte(read + 2)) ?? 0
+                    let low = hex_value(input.byte(read + 3)) ?? 0
+                    out = high * 16 + low
+                    used = 4
+                } else {
+                    out = unescape(next)
+                    used = 2
+                }
+            }
+            input.set(write, out)
+            write += 1
+            read += used
+        }
+        args.push(Arg { offset: word, len: write - word })
+    }
+}

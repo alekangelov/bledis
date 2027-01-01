@@ -1,0 +1,258 @@
+/// The seeded fuzzer for the parser. `blood test` runs a few thousand cases of it and
+/// `tools/resp_tool.sh fuzz` runs as many as asked for.
+namespace bledis.resp
+
+/// Xorshift64: small, and the same sequence on every build, so a seed replays a case.
+@derive(Copy)
+struct Rng {
+    state: u64,
+}
+
+priv fn Rng.new(seed: u64) -> Rng {
+    let r = Rng { state: (seed & 0xffffffff) * 2654435761 ^ (seed >> 32) ^ 0x9e3779b97f4a7c15 }
+    let _ = r.next_u64()
+    let _ = r.next_u64()
+    r
+}
+
+priv fn Rng.next_u64(mut r: Rng) -> u64 {
+    let x = r.state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    r.state = x
+    x
+}
+
+priv fn Rng.below(mut r: Rng, bound: u64) -> u64 {
+    r.next_u64() % bound
+}
+
+/// Appends a description of what the parser produced, so that two ways of feeding the same bytes
+/// can be compared.
+priv fn record_command(p: Parser, input: std.bytes.Bytes, mut record: std.bytes.Bytes) -> bool {
+    record.push_byte('*')
+    record.push_u64(p.args.len())
+    record.push_byte(' ')
+    for i in 0..p.args.len() {
+        let a = p.args[i]
+        if a.offset > input.len() || a.len > input.len() - a.offset {
+            return false
+        }
+        record.push_u64(a.len)
+        record.push_byte(':')
+        record.push_bytes(input.view_range(a.offset, a.offset + a.len))
+    }
+    record.push_byte('\n')
+    true
+}
+
+/// Feeds `data` to a fresh parser in the pieces that end at each of `cuts` (ascending) and at
+/// the end. False if a command's range fell outside the input.
+pub fn replay(data: [u8], limits: Limits, cuts: [u64], mut record: std.bytes.Bytes) -> bool {
+    let p = Parser.new(limits)
+    let input = std.bytes.Bytes.new()
+    let fed: u64 = 0
+    for piece in 0..=cuts.len() {
+        let upto = if piece < cuts.len() { cuts[piece] } else { data.len() }
+        for i in fed..upto {
+            input.push_byte(data[i])
+        }
+        fed = upto
+        loop {
+            match p.next(mut input) {
+                .Command => {
+                    if !record_command(p, input, mut record) {
+                        return false
+                    }
+                },
+                .NeedMore => break,
+                .Failed { error } => {
+                    record.push_byte('!')
+                    write_protocol_error(mut record, error)
+                    return true
+                },
+            }
+        }
+        p.compact(mut input)
+    }
+    true
+}
+
+pub fn same_bytes(a: std.bytes.Bytes, b: std.bytes.Bytes) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a.byte(i) != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_text(mut out: Vec<u8>, text: str) {
+    for i in 0..text.len() {
+        out.push(text.byte(i))
+    }
+}
+
+priv fn push_all(mut out: Vec<u8>, data: [u8]) {
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+}
+
+/// Appends one valid request in either form, and to `expected` what `replay` must record for it.
+priv fn gen_request(mut r: Rng, mut wire: Vec<u8>, mut expected: std.bytes.Bytes) {
+    let inline = r.below(3) == 0
+    let count = r.below(5)
+    if !inline {
+        push_text(mut wire, "*${count}\r\n")
+    }
+    if count > 0 {
+        expected.push_byte('*')
+        expected.push_u64(count)
+        expected.push_byte(' ')
+    }
+    for n in 0..count {
+        let len = r.below(9)
+        let value: Vec<u8> = []
+        for _i in 0..len {
+            value.push(r.below(256).to_u8())
+        }
+        expected.push_u64(len)
+        expected.push_byte(':')
+        expected.push_bytes(value)
+        if !inline {
+            push_text(mut wire, "$$${len}\r\n")
+            push_all(mut wire, value)
+            push_text(mut wire, "\r\n")
+            continue
+        }
+        // Inline form: everything as \xHH inside double quotes, which can spell any byte.
+        if n > 0 {
+            wire.push(' ')
+        }
+        wire.push('"')
+        let hex = "0123456789abcdef"
+        for i in 0..value.len() {
+            let b = value[i].to_u64()
+            push_text(mut wire, "\\x")
+            wire.push(hex.byte(b / 16))
+            wire.push(hex.byte(b % 16))
+        }
+        wire.push('"')
+    }
+    if inline {
+        push_text(mut wire, "\r\n")
+    }
+    if count > 0 {
+        expected.push_byte('\n')
+    }
+}
+
+/// A byte that is likely to mean something to the parser.
+priv fn gen_byte(mut r: Rng) -> u8 {
+    let alphabet = "*$\r\n\r\n0123456789- \t\"'\\xaf+"
+    let pick = r.below(alphabet.len() + 3)
+    if pick < alphabet.len() {
+        alphabet.byte(pick)
+    } else if pick == alphabet.len() {
+        0
+    } else {
+        r.below(256).to_u8()
+    }
+}
+
+priv fn mutate(mut r: Rng, wire: Vec<u8>) -> Vec<u8> {
+    let out = wire.clone()
+    for _edit in 0..(1 + r.below(4)) {
+        let at = r.below(out.len() + 1)
+        let kind = r.below(4)
+        let next: Vec<u8> = []
+        for i in 0..at {
+            next.push(out[i])
+        }
+        if kind == 0 {
+            // Truncate here.
+        } else {
+            if kind == 1 || kind == 2 {
+                next.push(gen_byte(mut r))
+            }
+            // 1 replaces, 2 inserts, 3 deletes.
+            let from = if kind == 2 || at >= out.len() { at } else { at + 1 }
+            for i in from..out.len() {
+                next.push(out[i])
+            }
+        }
+        out = next
+    }
+    out
+}
+
+priv fn fuzz_limits(mut r: Rng) -> Limits {
+    if r.below(2) == 0 {
+        Limits.standard()
+    } else {
+        Limits { max_inline: 1 + r.below(40), max_args: r.below(6), max_bulk: r.below(12), max_request: r.below(80) }
+    }
+}
+
+/// One case: a valid, mutated or random input, fed whole, byte by byte and split in two. With
+/// `every_split`, split at every position.
+pub fn fuzz_case(seed: u64, every_split: bool) -> bool {
+    let r = Rng.new(seed)
+    let kind = r.below(3)
+    let wire: Vec<u8> = []
+    let expected = std.bytes.Bytes.new()
+    if kind < 2 {
+        for _i in 0..(1 + r.below(3)) {
+            gen_request(mut r, mut wire, mut expected)
+        }
+    }
+    if kind == 1 {
+        wire = mutate(mut r, wire)
+    } else if kind == 2 {
+        for _i in 0..r.below(64) {
+            wire.push(gen_byte(mut r))
+        }
+    }
+    let limits = if kind == 0 { Limits.standard() } else { fuzz_limits(mut r) }
+
+    let whole = std.bytes.Bytes.new()
+    let none: Vec<u64> = []
+    if !replay(wire, limits, none, mut whole) {
+        return false
+    }
+    if kind == 0 && !same_bytes(whole, expected) {
+        return false
+    }
+    let bytewise: Vec<u64> = []
+    for i in 1..wire.len() {
+        bytewise.push(i)
+    }
+    let other = std.bytes.Bytes.new()
+    if !replay(wire, limits, bytewise, mut other) || !same_bytes(whole, other) {
+        return false
+    }
+    let splits: u64 = if every_split { wire.len() } else { 2 }
+    for i in 0..splits {
+        let at = if every_split { i } else { r.below(wire.len() + 1) }
+        other.clear()
+        if !replay(wire, limits, [at], mut other) || !same_bytes(whole, other) {
+            return false
+        }
+    }
+    true
+}
+
+/// Runs the cases `first..first + count`. Returns the seed of the first that failed.
+pub fn fuzz(first: u64, count: u64) -> Option<u64> {
+    for seed in first..(first + count) {
+        if !fuzz_case(seed, false) {
+            return .Some(seed)
+        }
+    }
+    .None
+}

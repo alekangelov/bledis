@@ -1,0 +1,295 @@
+/// Incremental RESP2 request parser, one per connection. It never copies argument bytes: a
+/// command is a list of ranges into the connection's input buffer.
+///
+/// Use: call `next` until it stops returning `Command`, then `compact` once. Consuming after
+/// every command would move the rest of the buffer each time, which is quadratic for a pipeline.
+namespace bledis.resp
+
+@derive(Copy, Eq)
+pub struct Limits {
+    /// Longest inline line, and longest `*N` or `$N` header line, line ending excluded.
+    pub max_inline: u64,
+    pub max_args: u64,
+    pub max_bulk: u64,
+    /// Bytes of one multibulk request, from its `*` to the end of its last argument.
+    pub max_request: u64,
+}
+
+pub fn Limits.standard() -> Limits {
+    Limits { max_inline: 65536, max_args: 1048576, max_bulk: 536870912, max_request: 1073741824 }
+}
+
+@derive(Copy, Eq)
+pub struct Arg {
+    pub offset: u64,
+    pub len: u64,
+}
+
+@derive(Copy, Eq)
+pub enum ProtocolError {
+    InvalidMultibulkLength
+    InvalidBulkLength
+    ExpectedDollar { got: u8 }
+    TooBigMbulkCount
+    TooBigBulkCount
+    TooBigInline
+    UnbalancedQuotes
+    TooBigRequest
+}
+
+@derive(Copy, Eq)
+pub enum Status {
+    /// `args` holds the command. The ranges are valid until the next `next` or `compact`.
+    Command
+    NeedMore
+    /// Send `write_protocol_error` and close. Every later call returns the same error.
+    Failed { error: ProtocolError }
+}
+
+pub struct Parser {
+    pub limits: Limits,
+    /// Reused from one command to the next.
+    pub args: Vec<Arg>,
+    /// First byte of the request being parsed; everything before it can be dropped.
+    priv start: u64,
+    /// First byte not yet parsed.
+    priv pos: u64,
+    /// How far the search for the current line's end has got, so that a line arriving in many
+    /// pieces is searched once.
+    priv scan: u64,
+    priv in_multi: bool,
+    /// Arguments still to come. While in a multibulk request, `args` offsets are relative to
+    /// `start`, so that `compact` does not have to touch them.
+    priv remaining: u64,
+    priv has_bulk: bool,
+    priv bulk_len: u64,
+    priv failed: Option<ProtocolError>,
+}
+
+pub fn Parser.new(limits: Limits) -> Parser {
+    Parser {
+        limits: limits,
+        args: [],
+        start: 0,
+        pos: 0,
+        scan: 0,
+        in_multi: false,
+        remaining: 0,
+        has_bulk: false,
+        bulk_len: 0,
+        failed: .None,
+    }
+}
+
+/// Parses the next command in `input`. The buffer is only written to for inline commands, whose
+/// quoting is decoded in place (the decoded form is never longer than the source).
+pub fn Parser.next(mut p: Parser, mut input: std.bytes.Bytes) -> Status {
+    if p.failed is .Some(error) {
+        return .Failed { error: error }
+    }
+    loop {
+        if !p.in_multi {
+            p.start = p.pos
+            p.args.clear()
+            if p.pos >= input.len() {
+                return .NeedMore
+            }
+            if input.byte(p.pos) != '*' {
+                let status = p.inline_line(mut input)
+                if status is .Some(s) {
+                    return s
+                }
+                continue
+            }
+            let found = p.find(input, '\r', true)
+            let .Some(cr) = found else {
+                if input.len() - p.pos > p.limits.max_inline {
+                    return p.fail_with(.TooBigMbulkCount)
+                }
+                return .NeedMore
+            }
+            if cr - p.pos > p.limits.max_inline {
+                return p.fail_with(.TooBigMbulkCount)
+            }
+            // The byte after CR is skipped unchecked, as Redis does, but it has to be here.
+            if cr + 1 >= input.len() {
+                return .NeedMore
+            }
+            let .Some(count) = parse_length(input, p.pos + 1, cr) else {
+                return p.fail_with(.InvalidMultibulkLength)
+            }
+            p.pos = cr + 2
+            p.scan = p.pos
+            if count <= 0 {
+                continue
+            }
+            if count.to_u64() > p.limits.max_args {
+                return p.fail_with(.InvalidMultibulkLength)
+            }
+            p.in_multi = true
+            p.remaining = count.to_u64()
+            p.has_bulk = false
+        }
+        if !p.has_bulk {
+            let found = p.find(input, '\r', false)
+            let .Some(cr) = found else {
+                if input.len() - p.pos > p.limits.max_inline {
+                    return p.fail_with(.TooBigBulkCount)
+                }
+                return .NeedMore
+            }
+            if cr - p.pos > p.limits.max_inline {
+                return p.fail_with(.TooBigBulkCount)
+            }
+            if cr + 1 >= input.len() {
+                return .NeedMore
+            }
+            let first = input.byte(p.pos)
+            if first != '$' {
+                return p.fail_with(.ExpectedDollar { got: first })
+            }
+            let .Some(len) = parse_length(input, p.pos + 1, cr) else {
+                return p.fail_with(.InvalidBulkLength)
+            }
+            if len < 0 || len.to_u64() > p.limits.max_bulk {
+                return p.fail_with(.InvalidBulkLength)
+            }
+            p.pos = cr + 2
+            p.scan = p.pos
+            // Checked on the declared size, so an oversized request fails before its bytes are
+            // buffered. Subtraction keeps the comparison free of overflow.
+            let used = p.pos - p.start + 2
+            if used > p.limits.max_request || len.to_u64() > p.limits.max_request - used {
+                return p.fail_with(.TooBigRequest)
+            }
+            p.has_bulk = true
+            p.bulk_len = len.to_u64()
+        }
+        let available = input.len() - p.pos
+        if available < 2 || available - 2 < p.bulk_len {
+            return .NeedMore
+        }
+        p.args.push(Arg { offset: p.pos - p.start, len: p.bulk_len })
+        p.pos += p.bulk_len + 2
+        p.scan = p.pos
+        p.has_bulk = false
+        p.remaining -= 1
+        if p.remaining == 0 {
+            for i in 0..p.args.len() {
+                let a = p.args[i]
+                p.args[i] = Arg { offset: a.offset + p.start, len: a.len }
+            }
+            p.in_multi = false
+            p.start = p.pos
+            return .Command
+        }
+    }
+}
+
+/// Drops the bytes of finished requests from `input`. Call it when the caller is done with the
+/// last command; the ranges in `args` are stale afterwards.
+pub fn Parser.compact(mut p: Parser, mut input: std.bytes.Bytes) {
+    if p.start == 0 {
+        return
+    }
+    input.consume(p.start)
+    p.pos -= p.start
+    p.scan -= p.start
+    p.start = 0
+}
+
+priv fn Parser.fail_with(mut p: Parser, error: ProtocolError) -> Status {
+    p.failed = .Some(error)
+    .Failed { error: error }
+}
+
+/// Looks for `delim` from where the last search stopped. With `stop_nul`, a NUL byte ends the
+/// search for good: Redis reads these lines as C strings, so a line holding a NUL never
+/// completes and is only rejected once it is too long.
+priv fn Parser.find(mut p: Parser, input: std.bytes.Bytes, delim: u8, stop_nul: bool) -> Option<u64> {
+    let n = input.len()
+    loop (i: u64 = p.scan) {
+        if i < n {
+            let b = input.byte(i)
+            if b == delim {
+                p.scan = i
+                break .Some(i)
+            }
+            if !(stop_nul && b == 0) {
+                continue(i + 1)
+            }
+        }
+        p.scan = i
+        break .None
+    }
+}
+
+/// Handles an inline request at `pos`. `None` means the line held no arguments and was skipped.
+priv fn Parser.inline_line(mut p: Parser, mut input: std.bytes.Bytes) -> Option<Status> {
+    let found = p.find(input, '\n', true)
+    let .Some(newline) = found else {
+        let length = input.len() - p.pos
+        // A final CR may still turn out to be part of the line ending.
+        let ending: u64 = if input.byte(input.len() - 1) == '\r' { 1 } else { 0 }
+        if length - ending > p.limits.max_inline {
+            return .Some(p.fail_with(.TooBigInline))
+        }
+        return .Some(.NeedMore)
+    }
+    let end = newline
+    if end > p.pos && input.byte(end - 1) == '\r' {
+        end -= 1
+    }
+    if end - p.pos > p.limits.max_inline {
+        return .Some(p.fail_with(.TooBigInline))
+    }
+    if !split_inline(mut input, p.pos, end, mut p.args) {
+        return .Some(p.fail_with(.UnbalancedQuotes))
+    }
+    p.pos = newline + 1
+    p.scan = p.pos
+    if p.args.is_empty() {
+        return .None
+    }
+    p.start = p.pos
+    .Some(.Command)
+}
+
+/// The integer in `input[from..to]`, accepted only in its one canonical spelling: no `+`, spaces,
+/// leading zeros or `-0`.
+priv fn parse_length(input: std.bytes.Bytes, from: u64, to: u64) -> Option<i64> {
+    if from >= to {
+        return .None
+    }
+    let negative = input.byte(from) == '-'
+    let first: u64 = if negative { from + 1 } else { from }
+    if first >= to {
+        return .None
+    }
+    if input.byte(first) == '0' {
+        if !negative && to - first == 1 {
+            return .Some(0)
+        }
+        return .None
+    }
+    // Accumulated as a negative number, whose range is the larger one.
+    let value: i64 = 0
+    for i in first..to {
+        let b = input.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let digit = (b - '0').to_i64()
+        if value < (std.i64.MIN + digit) / 10 {
+            return .None
+        }
+        value = value * 10 - digit
+    }
+    if negative {
+        return .Some(value)
+    }
+    if value == std.i64.MIN {
+        return .None
+    }
+    .Some(0 - value)
+}

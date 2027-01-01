@@ -1,0 +1,78 @@
+/// Number spellings and the CR/LF handling were recorded from Redis 8.12.2.
+namespace bledis.resp
+
+priv fn text_of(move out: std.bytes.Bytes) -> str {
+    out.into_str() ?? "not utf-8"
+}
+
+test "each reply type" {
+    let out = std.bytes.Bytes.new()
+    simple_string(mut out, std.bytes.of_str("OK"))
+    error_reply(mut out, std.bytes.of_str("ERR no"))
+    integer(mut out, -42)
+    integer(mut out, std.i64.MIN)
+    bulk(mut out, std.bytes.of_str("a\r\nb"))
+    bulk(mut out, std.bytes.of_str(""))
+    null_bulk(mut out)
+    null_array(mut out)
+    array_header(mut out, 2)
+    double_reply(mut out, 3.5)
+    assert text_of(move out) == "+OK\r\n-ERR no\r\n:-42\r\n:-9223372036854775808\r\n$$4\r\na\r\nb\r\n$$0\r\n\r\n$$-1\r\n*-1\r\n*2\r\n$$3\r\n3.5\r\n"
+}
+
+test "one-line replies cannot be broken by client bytes" {
+    let out = std.bytes.Bytes.new()
+    simple_string(mut out, std.bytes.of_str("a\r\n+b"))
+    error_reply(mut out, std.bytes.of_str("ERR unknown command 'FO\r\nO'"))
+    write_protocol_error(mut out, .ExpectedDollar { got: '\n' })
+    assert text_of(move out) == "+a  +b\r\n-ERR unknown command 'FO  O'\r\n-ERR Protocol error: expected '$', got ' '\r\n"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_integers(mut out: std.bytes.Bytes) {
+    for _i in 0..100 {
+        integer(mut out, std.i64.MIN)
+    }
+}
+
+test "integer replies do not allocate" {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    write_integers(mut out)
+    assert out.len() == 2300
+}
+
+test "doubles are spelled as Redis spells them" {
+    assert format_double(3.0) == "3"
+    assert format_double(-0.0) == "0"
+    assert format_double(3.5) == "3.5"
+    assert format_double(-1.5) == "-1.5"
+    assert format_double(0.1) == "0.1"
+    assert format_double(3.0000000000000004) == "3.0000000000000004"
+    assert format_double(123456789.125) == "123456789.125"
+    assert format_double(0.000001) == "0.000001"
+    assert format_double(-0.000001) == "-0.000001"
+    assert format_double(0.000025) == "0.000025"
+    assert format_double(0.0000001) == "1e-7"
+    assert format_double(0.00000015) == "1.5e-7"
+    assert format_double(0.000012345) == "1.2345e-5"
+    assert format_double(100000000000000000.0) == "100000000000000000"
+    assert format_double(123456789012345678.0) == "123456789012345680"
+    assert format_double(4611686018427387904.0) == "4611686018427387904"
+    assert format_double(9000000000000000000.0) == "9e+18"
+    assert format_double(9223372036854775807.0) == "9223372036854776000"
+    assert format_double(-9223372036854775808.0) == "-9223372036854776000"
+    assert format_double(12345678901234567890.0) == "12345678901234567000"
+    assert format_double(10000000000000000000.0) == "1e+19"
+    assert format_double(-1e19) == "-1e+19"
+    assert format_double(1.5e20) == "1.5e+20"
+    assert format_double(1e21) == "1e+21"
+    assert format_double(1.234e25) == "1.234e+25"
+    assert format_double(1e300) == "1e+300"
+    assert format_double(-1e-300) == "-1e-300"
+    assert format_double(5e-324) == "5e-324"
+    assert format_double(1.7976931348623157e308) == "1.7976931348623157e+308"
+    assert format_double(2.2250738585072014e-308) == "2.2250738585072014e-308"
+    let huge = 1e308
+    assert format_double(huge * 10.0) == "inf"
+    assert format_double(huge * -10.0) == "-inf"
+}
