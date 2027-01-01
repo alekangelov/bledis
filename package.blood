@@ -1,0 +1,8 @@
+/// Bledis: a Redis-compatible database with disk persistence and a built-in management UI.
+Package {
+    name: "bledis"
+    version: "0.1.0"
+    toolchain: "0.0.30"
+    src: "src"
+    entry: "bledis.main"
+}
