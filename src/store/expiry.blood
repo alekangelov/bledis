@@ -15,10 +15,13 @@ const STALE_SLACK: u64 = 64
 fn matching(t: Table, d: Deadline) -> u64 {
     let seg = t.segment_of(d.hash)
     let n: u64 = 0
-    for e in t.segs[seg].buckets[bucket_of(d.hash, t.segs[seg].depth)] {
-        if e.expires && e.hash == d.hash && e.deadline == d.at {
+    let rank = t.segs[seg].lower(d.hash)
+    while rank < t.segs[seg].hashes.len() && t.segs[seg].hashes[rank] == d.hash {
+        let slot = t.segs[seg].slots[rank].to_u64()
+        if t.segs[seg].entries[slot].expires && t.segs[seg].entries[slot].deadline == d.at {
             n += 1
         }
+        rank += 1
     }
     n
 }

@@ -131,3 +131,20 @@ test "scan does bounded work on a sparse table" {
     assert next != 0 || found == 1
     assert next >> 48 == 0
 }
+
+test "a scan never stops between hashes that share a cursor" {
+    // Hashes differ only below the cursor's 48 bits.
+    let s = Store.new(Options { seed: [9; 16], split_at: 8, hash_mask: 0xffff })
+    for i in 0..200 {
+        let k = scan_key("k", i)
+        let _ = s.set(k.view_of(), .Int(1), .Keep, 0)
+    }
+    let found: u64 = 0
+    let next = s.scan(0, 1, 0) { _k, _v, _t => found += 1 }
+    assert found == 200
+    assert next >> 48 == 0
+    if next != 0 {
+        assert s.scan(next, 1, 0) { _k, _v, _t => found += 1 } == 0
+        assert found == 200
+    }
+}

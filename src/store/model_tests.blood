@@ -62,10 +62,11 @@ fn live(m: Map<Vec<u8>, Ref>, k: Vec<u8>, now: i64) -> bool {
 }
 
 /// What the reference does when an operation that changes the store looks a key up.
-fn purge(mut m: Map<Vec<u8>, Ref>, k: Vec<u8>, now: i64) {
+fn purge(mut m: Map<Vec<u8>, Ref>, k: Vec<u8>, now: i64, mut died: Vec<Vec<u8>>) {
     let stored = m.contains(k)
     if stored && !live(m, k, now) {
         let _ = m.remove(k)
+        died.push(k.clone())
     }
 }
 
@@ -90,22 +91,25 @@ fn check_structure(s: Store) {
             assert t.dir[(g.prefix << spread) + i].to_u64() == seg
         }
         slots += 1 << spread
-        let count: u64 = 0
-        let bucket: u64 = 0
-        for b in g.buckets {
-            for e in b {
-                assert t.segment_of(e.hash) == seg
-                assert bucket_of(e.hash, g.depth) == bucket
-                assert e.hash == s.sip.hash13(e.key.view_of()) & s.hash_mask
-                count += 1
-                payload += e.key.len() + e.value.heap_len()
-                if e.expires {
-                    expiring += 1
-                }
+        let count = g.entries.len()
+        assert g.hashes.len() == count && g.slots.len() == count
+        let used: Set<u64> = Set.new()
+        for rank in 0..count {
+            let slot = g.slots[rank].to_u64()
+            assert used.insert(slot)
+            assert g.hashes[rank] == g.entries[slot].hash
+            if rank > 0 {
+                assert g.hashes[rank - 1] <= g.hashes[rank]
             }
-            bucket += 1
         }
-        assert count == g.count
+        for e in g.entries {
+            assert t.segment_of(e.hash) == seg
+            assert e.hash == s.sip.hash13(e.key.view_of()) & s.hash_mask
+            payload += e.key.len() + e.value.heap_len()
+            if e.expires {
+                expiring += 1
+            }
+        }
         entries += count
         seg += 1
     }
@@ -142,13 +146,11 @@ fn check_totals(s: Store, m: Map<Vec<u8>, Ref>) {
 
 /// The same figure as `used_bytes`, counted from scratch.
 fn Store.recount_bytes(s: Store) -> u64 {
-    let total: u64 = s.table.segs.len() * SEGMENT_BYTES + s.table.dir.len() * 4
+    let total: u64 = s.table.segs.len() * std.mem.size_of<Segment>() + s.table.dir.len() * 4
         + s.heap.len() * HEAP_ITEM_BYTES
     for g in s.table.segs {
-        for b in g.buckets {
-            for e in b {
-                total += std.mem.size_of<Entry>() + e.key.len() + e.value.heap_len()
-            }
+        for e in g.entries {
+            total += std.mem.size_of<Entry>() + INDEX_BYTES + e.key.len() + e.value.heap_len()
         }
     }
     total
@@ -208,8 +210,8 @@ fn check_scan(s: Store, m: Map<Vec<u8>, Ref>, now: i64, count: u64) {
 }
 
 fn expire_some(mut s: Store, mut m: Map<Vec<u8>, Ref>, now: i64, budget: u64) {
-    let gone: Vec<Vec<u8>> = []
-    let n = s.expire_due(now, budget) { k => gone.push(k.to_vec()) }
+    let n = s.expire_due(now, budget)
+    let gone = s.take_expired()
     assert n == gone.len()
     assert n <= budget
     let latest: i64 = std.i64.MIN
@@ -244,7 +246,11 @@ fn run_model(seed: u64, mask: u64, steps: u64, pool: u64) {
     let deepest: u64 = 0
     let merged = false
     let segments_before: u64 = 1
+    // Every death the reference has seen, to check the running total.
+    let deaths: u64 = 0
     for step in 0..steps {
+        // Keys the reference expects this step's operation to report, in order.
+        let died: Vec<Vec<u8>> = []
         // Alternate between growing and shrinking so that segments both split and merge.
         let shrinking = (step / (pool * 4)) % 2 == 1
         now += r.below(20).to_i64()
@@ -252,11 +258,11 @@ fn run_model(seed: u64, mask: u64, steps: u64, pool: u64) {
         let at: i64 = now + r.below(6000).to_i64() - 500
         let roll = r.below(100)
         if shrinking && roll < 45 {
-            purge(mut m, k, now)
+            purge(mut m, k, now, mut died)
             let had = m.remove(k).is_some()
             assert s.remove(k.view_of(), now) == had
         } else if roll < 45 {
-            purge(mut m, k, now)
+            purge(mut m, k, now, mut died)
             let data = random_bytes(mut r)
             let value = Value.from_bytes(data.view_of())
             let choice = r.below(6)
@@ -276,11 +282,11 @@ fn run_model(seed: u64, mask: u64, steps: u64, pool: u64) {
             m.insert(k.clone(), Ref { data: data, deadline: deadline, accessed: accessed })
             assert s.set(k.view_of(), value, expiry, now) == existed
         } else if roll < 55 {
-            purge(mut m, k, now)
+            purge(mut m, k, now, mut died)
             let had = m.remove(k).is_some()
             assert s.remove(k.view_of(), now) == had
         } else if roll < 63 {
-            purge(mut m, k, now)
+            purge(mut m, k, now, mut died)
             let deadline: Option<i64> = if r.below(3) == 0 { .None } else { .Some(at) }
             let there = m.contains(k)
             if m.remove(k) is .Some(e) {
@@ -290,9 +296,10 @@ fn run_model(seed: u64, mask: u64, steps: u64, pool: u64) {
             assert s.set_expiry(k.view_of(), deadline, now) == there
         } else if roll < 71 {
             let to = pool_key(r.below(pool))
-            purge(mut m, k, now)
+            purge(mut m, k, now, mut died)
             let there = m.contains(k)
             if there && k != to {
+                purge(mut m, to, now, mut died)
                 if m.remove(k) is .Some(e) {
                     let _ = m.remove(to)
                     m.insert(to.clone(), copy_ref(e))
@@ -301,7 +308,7 @@ fn run_model(seed: u64, mask: u64, steps: u64, pool: u64) {
             assert s.rename(k.view_of(), to.view_of(), now) == there
             check_key(s, m, to, now)
         } else if roll < 79 {
-            purge(mut m, k, now)
+            purge(mut m, k, now, mut died)
             let more = random_bytes(mut r)
             let offset = r.below(40)
             let overwrite = r.below(2) == 0
@@ -329,7 +336,7 @@ fn run_model(seed: u64, mask: u64, steps: u64, pool: u64) {
             }
             assert changed == there
         } else if roll < 83 {
-            purge(mut m, k, now)
+            purge(mut m, k, now, mut died)
             let there = m.contains(k)
             if m.remove(k) is .Some(e) {
                 let secs = (now / 1000).to_u64()
@@ -341,24 +348,33 @@ fn run_model(seed: u64, mask: u64, steps: u64, pool: u64) {
             if picked is .Some(p) {
                 assert live(m, p, now)
             }
-            // It may have deleted expired keys it landed on.
-            let dropped: Vec<Vec<u8>> = []
+            // It may have deleted expired keys it landed on. The totals below catch any deletion
+            // that went unreported.
+            let dropped = s.take_expired()
+            for key in dropped {
+                let stored = m.contains(key)
+                assert stored && !live(m, key, now)
+                let _ = m.remove(key)
+                deaths += 1
+            }
             let keys = m.keys_view()
             for key in keys {
-                if !s.contains(key.view_of(), std.i64.MIN) {
-                    assert !live(m, key, now)
-                    dropped.push(key.clone())
-                }
-            }
-            for key in dropped {
-                let _ = m.remove(key)
+                assert s.contains(key.view_of(), std.i64.MIN)
             }
         } else if roll < 90 {
             let budget: u64 = if r.below(4) == 0 { 1000000 } else { r.below(5) }
+            let before = m.len()
             expire_some(mut s, mut m, now, budget)
+            deaths += before - m.len()
         } else if roll < 91 {
             now += r.below(4000).to_i64()
         }
+        if roll < 87 || roll >= 90 {
+            assert s.take_expired() == died
+            deaths += died.len()
+        }
+        assert s.expired_total() == deaths
+        assert s.len() == m.len()
         check_key(s, m, k, now)
         if s.next_deadline() is .Some(next) {
             let keys = m.keys_view()
